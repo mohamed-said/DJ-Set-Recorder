@@ -1,0 +1,478 @@
+import CRealtime
+import CoreAudio
+import Foundation
+import RecorderCore
+
+// Silent tests. Run all: ./test.sh   One group: .build/debug/coretests <group>
+
+func check(_ ok: Bool, _ what: String) {
+    print(ok ? "  ok    \(what)" : "  FAIL  \(what)")
+    if !ok { exit(1) }
+}
+
+let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("coretests-\(getpid())")
+try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+/// A different, repeatable 24-bit value for every frame and channel.
+@inline(__always) func value(_ frame: Int, _ ch: Int) -> Int32 {
+    var x = UInt64(truncatingIfNeeded: frame) &* 16 &+ UInt64(ch) &+ 1
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    return Int32(truncatingIfNeeded: (x ^ (x >> 31)) & 0xff_ffff) - 8_388_608
+}
+
+/// Stands in for the mixer: calls the real IOProc with 12 channels of audio.
+final class FakeXone {
+    let session: CaptureSession
+    var frame = 0
+    let block: Int
+    private let data: UnsafeMutablePointer<Float>
+    init(_ s: CaptureSession, block: Int = 512) {
+        session = s; self.block = block
+        data = .allocate(capacity: block * 12)
+    }
+    deinit { data.deallocate() }
+    func push(skipping gap: Int = 0) {
+        frame += gap
+        for i in 0..<block { for c in 0..<12 { data[i * 12 + c] = Float(value(frame + i, c)) / 8_388_608 } }
+        var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+            mNumberChannels: 12, mDataByteSize: UInt32(block * 48), mData: data))
+        var t = AudioTimeStamp()
+        t.mSampleTime = Double(frame); t.mFlags = .sampleTimeValid
+        var out = AudioBufferList()
+        _ = rt_ioproc(0, &t, &list, &t, &out, &t, UnsafeMutableRawPointer(session.capture))
+        frame += block
+    }
+    /// As fast as the writer can keep up.
+    func push(blocks: Int) {
+        for _ in 0..<blocks {
+            while session.stats.framesCaptured - session.framesWritten > 1 << 19 { usleep(500) }
+            push()
+        }
+    }
+}
+
+struct WAV {
+    let data: Data; let riff: String; let rate: UInt32; let bits: UInt16; let channels: UInt16; let frames: Int
+    init(_ url: URL) throws {
+        let d = try Data(contentsOf: url, options: .alwaysMapped)
+        func le<T: FixedWidthInteger>(_ at: Int, _: T.Type) -> T {
+            d.withUnsafeBytes { (b: UnsafeRawBufferPointer) -> T in T(littleEndian: b.loadUnaligned(fromByteOffset: at, as: T.self)) }
+        }
+        data = d
+        riff = String(decoding: d[0..<4], as: UTF8.self)
+        channels = le(58, UInt16.self); rate = le(60, UInt32.self); bits = le(70, UInt16.self)
+        frames = (riff == "RF64" ? Int(le(28, UInt64.self)) : Int(le(76, UInt32.self))) / 6
+    }
+    /// True if frames from..<to hold exactly channels 11/12 starting at source frame `start`.
+    func matches(start: Int, from: Int = 0, to: Int? = nil) -> Bool {
+        data.withUnsafeBytes { (b: UnsafeRawBufferPointer) -> Bool in
+            for i in from..<(to ?? frames) {
+                for c in 0..<2 {
+                    let o = 80 + i * 6 + c * 3
+                    let v = Int32(b[o]) | Int32(b[o + 1]) << 8 | Int32(Int8(bitPattern: b[o + 2])) << 16
+                    if v != value(start + i, 10 + c) { return false }
+                }
+            }
+            return true
+        }
+    }
+}
+
+func writer(_ url: URL, rate: Double = 44100, limit: UInt64 = UInt64(UInt32.max)) throws -> WAVWriter {
+    try WAVWriter(store: FileStore(creating: url), sampleRate: rate, riffLimit: limit)
+}
+
+func shell(_ args: [String]) -> (Int32, String) {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/env"); p.arguments = args
+    p.standardOutput = pipe; p.standardError = pipe
+    try! p.run()
+    let d = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus, String(decoding: d, as: UTF8.self))
+}
+
+func exact() throws {
+    let url = tmp.appendingPathComponent("a.wav")
+    let s = CaptureSession(left: 10, right: 11), x = FakeXone(s, block: 471)
+    x.push(blocks: 20)
+    usleep(100_000)
+    let start = x.frame
+    s.startRecording(to: try writer(url))
+    x.push(blocks: 3000)
+    let r = s.stopRecording()!
+    let w = try WAV(url)
+    check(w.riff == "RIFF" && w.rate == 44100 && w.bits == 24 && w.channels == 2, "header says 44.1 kHz, 24-bit, stereo")
+    check(w.frames == 471 * 3000 && r.frames == UInt64(w.frames), "nothing missing at the start or end")
+    check(w.matches(start: start), "every sample equals USB 11/12 exactly, left and right in order")
+    check(r.lostFrames == 0 && r.error == nil, "take reported as clean")
+    let (code, out) = shell(["afinfo", url.path])
+    check(code == 0 && out.contains("44100 Hz") && out.contains("24-bit"), "macOS can open the file")
+    s.shutdown()
+}
+
+func long() throws {
+    // Four hours of audio. Heavy, so written to a store that verifies instead of using disk.
+    final class Verify: ByteStore {
+        var next: UInt64 = 80, good = true, header = [UInt8](), start = 0, checked = 0
+        func write(_ b: UnsafeRawBufferPointer, at o: UInt64) {
+            if o == 0 { header = Array(b); return }
+            if o != next { good = false }
+            // Check the first frame of each block: enough to catch any slip, repeat or gap.
+            let f = Int(o - 80) / 6
+            let v = Int32(b[0]) | Int32(b[1]) << 8 | Int32(Int8(bitPattern: b[2])) << 16
+            if v != value(start + f, 10) { good = false }
+            checked += 1
+            next += UInt64(b.count)
+        }
+        func sync() {}
+        func close(finalSize: UInt64) { if finalSize != next { good = false } }
+    }
+    let v = Verify(), s = CaptureSession(left: 10, right: 11), x = FakeXone(s, block: 4096)
+    s.startRecording(to: try WAVWriter(store: v, sampleRate: 44100))
+    let blocks = 4 * 3600 * 44100 / 4096
+    x.push(blocks: blocks)
+    let r = s.stopRecording()!
+    check(r.frames == UInt64(blocks * 4096) && r.lostFrames == 0, "4 hours captured with no lost frames")
+    check(v.good && v.checked > 1000, "4 hours in the right order")
+    s.shutdown()
+}
+
+func large() throws {
+    let url = tmp.appendingPathComponent("big.wav")
+    let s = CaptureSession(left: 10, right: 11), x = FakeXone(s)
+    s.startRecording(to: try writer(url, limit: 2_000_000)) // lowered from 4 GB
+    x.push(blocks: 2000)
+    _ = s.stopRecording()
+    let w = try WAV(url)
+    check(w.riff == "RF64" && w.frames == 2000 * 512 && w.matches(start: 0), "oversized file becomes a correct RF64")
+    let (code, out) = shell(["ffprobe", "-v", "error", "-show_entries", "stream=duration_ts,sample_rate", url.path])
+    if code == 127 { print("  skip  ffprobe not installed") }
+    else { check(code == 0 && out.contains("duration_ts=\(2000 * 512)"), "ffmpeg reads its full length") }
+    s.shutdown()
+}
+
+func disk() throws {
+    final class Slow: ByteStore {
+        let f: FileStore; var writes = 0
+        init(_ u: URL) throws { f = try FileStore(creating: u) }
+        func write(_ b: UnsafeRawBufferPointer, at o: UInt64) throws {
+            writes += 1
+            if writes == 10 { sleep(5) }
+            try f.write(b, at: o)
+        }
+        func sync() throws { try f.sync() }
+        func close(finalSize: UInt64) throws { try f.close(finalSize: finalSize) }
+    }
+    final class Full: ByteStore {
+        let f: FileStore; init(_ u: URL) throws { f = try FileStore(creating: u) }
+        func write(_ b: UnsafeRawBufferPointer, at o: UInt64) throws {
+            if o + UInt64(b.count) > 1_000_000 {
+                try f.write(UnsafeRawBufferPointer(rebasing: b[0..<100]), at: o) // partial, then full
+                throw RecorderError("No space left on device")
+            }
+            try f.write(b, at: o)
+        }
+        func sync() throws { try f.sync() }
+        func close(finalSize: UInt64) throws { try f.close(finalSize: finalSize) }
+    }
+    let a = tmp.appendingPathComponent("slow.wav")
+    var s = CaptureSession(left: 10, right: 11), x = FakeXone(s)
+    s.startRecording(to: try WAVWriter(store: Slow(a), sampleRate: 44100))
+    let t0 = Date()
+    while Date().timeIntervalSince(t0) < 7 { x.push(); usleep(10_000) } // roughly real time
+    let r = s.stopRecording()!
+    check(r.lostFrames == 0 && r.frames == UInt64(x.frame), "5-second disk freeze loses nothing")
+    check(try WAV(a).matches(start: 0), "audio across the freeze is exact")
+    s.shutdown()
+
+    let b = tmp.appendingPathComponent("full.wav")
+    s = CaptureSession(left: 10, right: 11); x = FakeXone(s)
+    s.startRecording(to: try WAVWriter(store: Full(b), sampleRate: 44100))
+    for _ in 0..<600 { x.push(); usleep(200) }
+    usleep(200_000)
+    check(s.writeFailed, "full disk is noticed")
+    let q = s.stopRecording()!, w = try WAV(b)
+    check(q.error != nil && w.frames > 0 && w.data.count == 80 + w.frames * 6 && w.matches(start: 0),
+          "full disk keeps valid audio up to that point")
+    s.shutdown()
+}
+
+func gaps() throws {
+    var s = CaptureSession(left: 10, right: 11), x = FakeXone(s)
+    x.push()
+    s.startRecording(to: try writer(tmp.appendingPathComponent("gap.wav")))
+    x.push(); x.push(skipping: 700); x.push()
+    check(s.stopRecording()!.lostFrames == 700, "a 700-frame dropout is reported as exactly 700")
+    s.shutdown()
+
+    final class Stuck: ByteStore {
+        func write(_ b: UnsafeRawBufferPointer, at o: UInt64) { if o > 0 { sleep(1) } }
+        func sync() {}
+        func close(finalSize: UInt64) {}
+    }
+    s = CaptureSession(left: 10, right: 11, capacityFrames: 4096); x = FakeXone(s)
+    s.startRecording(to: try WAVWriter(store: Stuck(), sampleRate: 44100))
+    for _ in 0..<40 { x.push(); usleep(5000) }
+    check(s.stopRecording()!.lostFrames > 0, "an overflowing buffer is reported, not hidden")
+    s.shutdown()
+}
+
+func crash() throws {
+    let url = tmp.appendingPathComponent("crash.wav")
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = ["crash-child", url.path]
+    try p.run()
+    sleep(6)
+    kill(p.processIdentifier, SIGKILL)
+    p.waitUntilExit()
+    let w = try WAV(url)
+    check(w.frames > 44100 * 3, "killed after 6 s: \(w.frames / 44100) s is playable")
+    check(w.matches(start: 0), "the surviving audio is exact")
+    check(shell(["afinfo", url.path]).0 == 0, "macOS can open it")
+}
+
+func crashChild(_ path: String) throws -> Never {
+    let s = CaptureSession(left: 10, right: 11), x = FakeXone(s, block: 441)
+    s.startRecording(to: try writer(URL(fileURLWithPath: path)))
+    let t0 = Date()
+    while true {
+        while Double(x.frame) < Date().timeIntervalSince(t0) * 44100 { x.push() }
+        usleep(5000)
+    }
+}
+
+func unplug() throws {
+    final class Fake: AudioInput {
+        let session = CaptureSession(left: 10, right: 11); let sampleRate: Double
+        var isHealthy = true; let bitDepth = 32, bestBitDepth = 32
+        lazy var x = FakeXone(session)
+        init(_ r: Double) { sampleRate = r }
+        func close() { session.shutdown() }
+    }
+    var plugged: Fake? = Fake(44100), free: Int64 = 100_000_000_000
+    let dir = tmp.appendingPathComponent("sets")
+    let r = Recorder(folder: dir, freeBytes: { free }, openInput: { plugged })
+    r.checkHealth(); r.record()
+    let first = plugged!
+    first.x.push(blocks: 100)
+    first.isHealthy = false; plugged = nil
+    r.checkHealth()
+    check(!r.isWriting && r.wantsRecording && r.problem != nil, "unplugging saves the file and warns")
+    check(try WAV(r.files[0]).matches(start: 0) && WAV(r.files[0]).frames == 51200, "audio before the unplug is complete")
+    r.checkHealth()
+    plugged = Fake(48000)
+    r.checkHealth()
+    check(r.isWriting && r.files.count == 2, "reconnecting resumes in a new file")
+    plugged!.x.push(blocks: 50)
+    free = 1000
+    r.checkHealth()
+    check(!r.wantsRecording && !r.isWriting, "low disk space stops and saves")
+    check(try WAV(r.files[1]).rate == 48000 && WAV(r.files[1]).frames == 25600, "second file is complete at its new rate")
+    r.record()
+    check(!r.wantsRecording && r.problem != nil, "won't start without disk space")
+    free = 100_000_000_000
+    r.record(); plugged!.x.push(blocks: 10)
+    plugged = nil // the stalled input can't be reopened
+    for _ in 0..<5 { r.checkHealth() }
+    check(!r.isWriting && r.wantsRecording && r.problem != nil, "a silent stall counts as an interruption")
+    check(try WAV(r.files[0]).frames == 5120, "audio before the stall is complete")
+    r.stop()
+    check(!r.isWriting, "stop works while interrupted")
+}
+
+func blackhole() throws {
+    guard let d = AudioDevice.named("BlackHole 2ch") else { print("  skip  BlackHole not installed"); return }
+    guard !d.isInUse else { print("  skip  BlackHole is in use by another app"); return }
+    var pos = 0
+    var play: AudioDeviceIOProcID?
+    AudioDeviceCreateIOProcIDWithBlock(&play, d.id, nil) { _, _, _, out, _ in
+        let b = UnsafeMutableAudioBufferListPointer(out)[0]
+        let p = b.mData!.assumingMemoryBound(to: Float.self), n = Int(b.mDataByteSize) / 8
+        for i in 0..<n { p[i * 2] = Float(value(pos + i, 10)) / 8_388_608; p[i * 2 + 1] = Float(value(pos + i, 11)) / 8_388_608 }
+        pos += n
+    }
+    AudioDeviceStart(d.id, play)
+    defer { AudioDeviceStop(d.id, play); AudioDeviceDestroyIOProcID(d.id, play!) }
+    let input = try LiveInput(device: d, left: 0, right: 1)
+    defer { input.close() }
+    sleep(1)
+    let url = tmp.appendingPathComponent("bh.wav")
+    input.session.startRecording(to: try writer(url, rate: input.sampleRate))
+    sleep(10)
+    let r = input.session.stopRecording()!, w = try WAV(url)
+    let peak = input.session.takePeaks()
+    if peak.left == 0 { print("  skip  macOS gave us silence: this terminal has no microphone permission"); return }
+    check(abs(Double(r.frames) / input.sampleRate - 10) < 0.3 && r.lostFrames == 0, "10 s through Core Audio, nothing lost")
+    let start = (0..<Int(input.sampleRate * 5)).first { w.matches(start: $0, to: 8) }
+    check(start != nil && w.matches(start: start!), "bit-for-bit identical after Core Audio")
+}
+
+func xone() throws {
+    guard let d = AudioDevice.xone96() else { print("  skip  Xone:96 not connected"); return }
+    print("  info  \(d.name): \(d.sampleRate) Hz, \(d.bitDepth)-bit now, \(d.bestBitDepth)-bit available, in use: \(d.isInUse)")
+    let input = try LiveInput(device: d, left: 10, right: 11)
+    defer { input.close() }
+    sleep(1); _ = input.session.takePeaks()
+    let url = tmp.appendingPathComponent("xone.wav")
+    input.session.startRecording(to: try writer(url, rate: input.sampleRate))
+    sleep(5)
+    let r = input.session.stopRecording()!, p = input.session.takePeaks()
+    check(abs(Double(r.frames) / input.sampleRate - 5) < 0.3 && r.lostFrames == 0, "5 s from the real mixer, nothing lost")
+    print("  info  peak on 11/12: \(20 * log10(max(p.left, 1e-9))) / \(20 * log10(max(p.right, 1e-9))) dBFS")
+}
+
+final class FakeInput: AudioInput {
+    let session: CaptureSession; let sampleRate: Double = 44100
+    var isHealthy = true; let bitDepth = 32, bestBitDepth = 32
+    lazy var x = FakeXone(session)
+    init(isValid: (() -> Bool)? = nil) { session = CaptureSession(left: 10, right: 11, isValid: isValid) }
+    func close() { session.shutdown() }
+}
+
+/// One callback carrying `channels` channels, all at `level`.
+func push(_ s: CaptureSession, channels: Int, level: Float = 0.5) {
+    var samples = [Float](repeating: level, count: 512 * channels)
+    samples.withUnsafeMutableBytes { b in
+        var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+            mNumberChannels: UInt32(channels), mDataByteSize: UInt32(b.count), mData: b.baseAddress))
+        var t = AudioTimeStamp(), out = AudioBufferList()
+        _ = rt_ioproc(0, &t, &list, &t, &out, &t, UnsafeMutableRawPointer(s.capture))
+    }
+}
+
+func health() throws {
+    let dir = tmp.appendingPathComponent("health")
+    func onDisk() -> Int { (try? FileManager.default.contentsOfDirectory(atPath: dir.path).count) ?? 0 }
+    var opened: [FakeInput] = []
+    var r = Recorder(folder: dir, freeBytes: { 100_000_000_000 }, openInput: { opened.append(FakeInput()); return opened.last })
+    r.checkHealth(); r.record()
+    for _ in 0..<60 { r.checkHealth() }
+    check(opened.count > 10 && onDisk() == 0 && r.files.isEmpty, "a silent mixer leaves no empty files")
+    check((r.problem ?? "").split(separator: "\n").count == 1 && r.wantsRecording, "and the warning doesn't grow")
+    opened.last!.x.push(blocks: 1)
+    r.checkHealth()
+    check(r.isWriting, "recording resumes once audio arrives")
+    opened.last!.x.push(blocks: 10)
+    for _ in 0..<4 { push(opened.last!.session, channels: 8); r.checkHealth() }
+    check(!r.isWriting && r.files.count == 1, "losing channels 11/12 counts as an interruption")
+    r.stop()
+
+    var attempts = 0
+    r = Recorder(folder: dir, freeBytes: { 100_000_000_000 }, openInput: {
+        attempts += 1
+        if attempts == 1 { throw RecorderError("isn't ready") }
+        return FakeInput()
+    })
+    r.checkHealth()
+    check(r.problem == "isn't ready", "a failed connection is reported")
+    r.checkHealth()
+    check(r.problem == nil, "and forgotten once connected")
+
+    var current = FakeInput()
+    r = Recorder(folder: dir, freeBytes: { 100_000_000_000 }, openInput: { current })
+    r.checkHealth()
+    push(current.session, channels: 12, level: 1)
+    r.record()
+    check(r.clippedSamples == 0, "clipping before Record is ignored")
+    push(current.session, channels: 12)
+    current.isHealthy = false
+    let old = current
+    r.checkHealth() // reopens the same dead input once
+    current = FakeInput()
+    r.checkHealth(); r.checkHealth()
+    check(old !== current && r.isWriting, "reconnected")
+    push(current.session, channels: 12, level: 1)
+    check(r.clippedSamples == 1024, "clipping after a reconnect is counted")
+    r.stop()
+    check(r.clippedSamples == 1024, "and kept after Stop")
+
+    var valid = true
+    let lock = NSLock()
+    let s = CaptureSession(left: 10, right: 11) { lock.lock(); defer { lock.unlock() }; return valid }
+    push(s, channels: 12)
+    lock.lock(); valid = false; lock.unlock()
+    usleep(200_000)
+    push(s, channels: 12)
+    check(s.isHalted && s.stats.framesCaptured == 512, "no audio is accepted after the sample rate changes")
+    s.shutdown()
+
+    let link = tmp.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: "/dev"))
+    check(Library.freeBytes(at: link.appendingPathComponent("missing")) < 1_000_000_000
+          && Library.freeBytes(at: tmp.appendingPathComponent("a/b")) > 0, "free space is read from the folder's own drive")
+}
+
+func slowstop() throws {
+    final class Slow: ByteStore {
+        func write(_ b: UnsafeRawBufferPointer, at o: UInt64) { usleep(200_000) }
+        func sync() {}
+        func close(finalSize: UInt64) {}
+    }
+    let s = CaptureSession(left: 10, right: 11, capacityFrames: 1 << 16)
+    s.startRecording(to: try WAVWriter(store: Slow(), sampleRate: 44100))
+    let quit = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        // Several times faster than the store, even in a slow debug build.
+        while quit.wait(timeout: .now()) == .timedOut { push(s, channels: 12); usleep(1000) }
+        done.signal()
+    }
+    sleep(2)
+    let t0 = Date()
+    let r = s.stopRecording()!
+    check(Date().timeIntervalSince(t0) < 3, "Stop returns while the mixer outpaces the disk")
+    check(r.lostFrames > 0 && r.frames > 0, "and the overflow is reported")
+    quit.signal()
+    done.wait()
+    s.shutdown()
+}
+
+func failedstart() throws {
+    let dir = tmp.appendingPathComponent("failed")
+    let input = FakeInput()
+    let r = Recorder(folder: dir, freeBytes: { 100_000_000_000 }, openInput: { input })
+    signal(SIGXFSZ, SIG_IGN)
+    var old = rlimit(), none = rlimit()
+    getrlimit(RLIMIT_FSIZE, &old)
+    none = old; none.rlim_cur = 0 // files can be created but not written
+    fflush(stdout)
+    setrlimit(RLIMIT_FSIZE, &none)
+    r.record()
+    setrlimit(RLIMIT_FSIZE, &old)
+    check(!r.wantsRecording && r.problem != nil, "a header that can't be written is reported")
+    check(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty, "and leaves no broken file")
+    r.shutdown()
+}
+
+func lifecycle() throws {
+    weak var last: CaptureSession?
+    for i in 0..<50 {
+        try autoreleasepool {
+            let s = CaptureSession(left: 10, right: 11)
+            last = s
+            s.startRecording(to: try writer(tmp.appendingPathComponent("l\(i).wav")))
+            push(s, channels: 12)
+            _ = s.stopRecording()
+            s.shutdown(); s.shutdown()
+            _ = s.stats
+        }
+    }
+    usleep(300_000)
+    check(last == nil, "50 sessions opened and closed, buffers released, double shutdown is safe")
+}
+
+let groups: [String: () throws -> Void] = [
+    "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,
+    "exact": exact, "long": long, "large": large, "disk": disk, "gaps": gaps,
+    "crash": crash, "unplug": unplug, "blackhole": blackhole, "xone": xone,
+]
+let args = CommandLine.arguments
+if args.count == 3, args[1] == "crash-child" { try crashChild(args[2]) }
+guard args.count == 2, let run = groups[args[1]] else {
+    print("usage: coretests \(groups.keys.sorted().joined(separator: "|"))"); exit(2)
+}
+defer { try? FileManager.default.removeItem(at: tmp) }
+print("\(args[1]):")
+alarm(60) // a hang is a failure
+try run()
