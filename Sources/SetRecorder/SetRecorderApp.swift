@@ -8,7 +8,7 @@ import SwiftUI
     @StateObject private var model = AppModel.shared
 
     var body: some Scene {
-        Window("Set Recorder", id: "main") { ContentView(model: model) }
+        Window("Set Recorder", id: "main") { MainView(model: model, meters: model.meterModel) }
             .windowResizability(.contentSize)
         MenuBarExtra {
             ContentView(model: model)
@@ -57,68 +57,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { AppModel.shared.shutdown() } }
 }
 
+struct StatusRow: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        HStack {
+            Circle().fill(model.connected ? .green : .orange).frame(width: 8, height: 8)
+            Text(model.connected ? "Xone:96" : "Xone:96 not connected")
+            Spacer()
+            Text(model.format).foregroundStyle(.secondary)
+            Button(action: model.toggleAppearance) {
+                Image(systemName: model.isDark ? "sun.max" : "moon")
+            }
+            .help(model.isDark ? "Switch to light mode" : "Switch to dark mode")
+            .accessibilityLabel(model.isDark ? "Switch to light mode" : "Switch to dark mode")
+        }
+        .font(.callout)
+    }
+}
+
+struct MasterMeters: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 5) { Meter(db: model.left); Meter(db: model.right) }
+            .accessibilityLabel("Master level")
+    }
+}
+
+struct RecordButton: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let off = model.micDenied || (!model.connected && !model.recording)
+        Button(action: model.toggle) {
+            Label(model.recording ? "Stop" : "Record", systemImage: model.recording ? "stop.fill" : "circle.fill")
+                .font(.title2.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .foregroundStyle(.white)
+                .background(model.recording ? Color(white: 0.35) : .red, in: RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(off)
+        .opacity(off ? 0.4 : 1)
+    }
+}
+
+struct Notices: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        if model.waiting { Text("Waiting for the mixer…").foregroundStyle(.orange) }
+
+        if model.micDenied {
+            Text("macOS is blocking audio input. Allow Set Recorder under Microphone, then reopen the app.")
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Open Privacy Settings") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+            }
+        }
+
+        ForEach(model.warnings, id: \.self) { w in
+            Label(w, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if model.canRaiseQuality {
+            Button("I've quit the other app, switch to full quality", action: model.raiseQuality)
+        }
+    }
+}
+
+struct Footer: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Divider()
+        HStack {
+            Button(model.files.isEmpty || model.recording ? "Open Folder" : "Show Recording", action: model.showFiles)
+            Spacer()
+            Text(String(format: "%.0f h free", model.hoursLeft.rounded(.down))).foregroundStyle(.secondary)
+            Button("Quit") { NSApp.terminate(nil) }
+        }
+        .font(.callout)
+        Text(model.hotKeyFailed ? "The ⌃⌥⌘R shortcut isn't available" : "⌃⌥⌘R starts and stops from any app")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+/// The compact panel under the menu bar icon.
 struct ContentView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
         VStack(spacing: 14) {
-            HStack {
-                Circle().fill(model.connected ? .green : .orange).frame(width: 8, height: 8)
-                Text(model.connected ? "Xone:96" : "Xone:96 not connected")
-                Spacer()
-                Text(model.format).foregroundStyle(.secondary)
-            }
-            .font(.callout)
-
+            StatusRow(model: model)
             Text(model.clock).font(.system(size: 46, weight: .medium, design: .rounded)).monospacedDigit()
-
-            VStack(spacing: 5) { Meter(db: model.left); Meter(db: model.right) }
-                .accessibilityLabel("Input level")
-
-            Button(action: model.toggle) {
-                Label(model.recording ? "Stop" : "Record", systemImage: model.recording ? "stop.fill" : "circle.fill")
-                    .font(.title2.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .foregroundStyle(.white)
-                    .background(model.recording ? Color(white: 0.25) : .red, in: RoundedRectangle(cornerRadius: 10))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(model.micDenied || (!model.connected && !model.recording))
-            .opacity(model.micDenied || (!model.connected && !model.recording) ? 0.4 : 1)
-
-            if model.waiting { Text("Waiting for the mixer…").foregroundStyle(.orange) }
-
-            if model.micDenied {
-                Text("macOS is blocking audio input. Allow Set Recorder under Microphone, then reopen the app.")
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Open Privacy Settings") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
-                }
-            }
-
-            ForEach(model.warnings, id: \.self) { w in
-                Label(w, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if model.canRaiseQuality {
-                Button("I've quit the other app, switch to full quality", action: model.raiseQuality)
-            }
-
-            Divider()
-            HStack {
-                Button(model.files.isEmpty || model.recording ? "Open Folder" : "Show Recording", action: model.showFiles)
-                Spacer()
-                Text(String(format: "%.0f h free", model.hoursLeft.rounded(.down))).foregroundStyle(.secondary)
-                Button("Quit") { NSApp.terminate(nil) }
-            }
-            .font(.callout)
-            Text(model.hotKeyFailed ? "The ⌃⌥⌘R shortcut isn't available" : "⌃⌥⌘R starts and stops from any app").font(.caption).foregroundStyle(.secondary)
+            MasterMeters(model: model)
+            RecordButton(model: model)
+            Notices(model: model)
+            Footer(model: model)
         }
         .padding(18)
         .frame(width: 320)
+    }
+}
+
+/// The full window, with band and channel meters.
+struct MainView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var meters: MeterModel
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                StatusRow(model: model)
+                HStack(spacing: 18) {
+                    Text(model.clock).font(.system(size: 46, weight: .medium, design: .rounded)).monospacedDigit()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Master (USB 11/12)").font(.caption).foregroundStyle(.secondary)
+                        MasterMeters(model: model)
+                    }
+                    RecordButton(model: model).frame(width: 150)
+                }
+                Notices(model: model)
+                BandPanel(snapshot: meters.snapshot)
+                ChannelPanel(snapshot: meters.snapshot, reset: model.resetMeter, resetAll: model.resetMeters)
+                if model.connected && !meters.available {
+                    Text("The band and channel meters couldn't start. Recording still works.")
+                        .font(.callout).foregroundStyle(.orange)
+                }
+                Footer(model: model)
+            }
+            .padding(18)
+        }
+        .frame(width: 760)
+        .frame(minHeight: 480, idealHeight: 860, maxHeight: .infinity)
     }
 }
 

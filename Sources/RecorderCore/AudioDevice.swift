@@ -102,6 +102,9 @@ public final class LiveInput: AudioInput {
     public let sampleRate: Double
     public let session: CaptureSession
     private var procID: AudioDeviceIOProcID?
+    /// Nil if the meters couldn't be started. Recording works either way.
+    public private(set) var meters: MeterBank?
+    private var meterProcs: [AudioDeviceIOProcID] = []
 
     public init(device: AudioDevice, left: UInt32, right: UInt32) throws {
         self.device = device
@@ -117,6 +120,32 @@ public final class LiveInput: AudioInput {
             close()
             throw RecorderError("Couldn't start \(device.name) (Core Audio error \(status)).")
         }
+        startMeters()
+    }
+
+    private func startMeters() {
+        guard device.inputChannels > Int(MeterBank.pairs.map(\.right).max()!) else { return }
+        let bank = MeterBank(sampleRate: sampleRate)
+        meters = bank
+        for capture in bank.captures {
+            var p: AudioDeviceIOProcID?
+            var status = AudioDeviceCreateIOProcID(device.id, rt_ioproc, UnsafeMutableRawPointer(capture), &p)
+            if let p {
+                meterProcs.append(p)
+                if status == noErr { status = AudioDeviceStart(device.id, p) }
+            }
+            if status != noErr { return stopMeters() }
+        }
+    }
+
+    private func stopMeters() {
+        for p in meterProcs {
+            AudioDeviceStop(device.id, p)
+            AudioDeviceDestroyIOProcID(device.id, p)
+        }
+        meterProcs = []
+        meters?.shutdown()
+        meters = nil
     }
 
     public var isHealthy: Bool { !session.isHalted && device.isAlive && device.sampleRate == sampleRate }
@@ -126,6 +155,7 @@ public final class LiveInput: AudioInput {
     deinit { close() }
 
     public func close() {
+        stopMeters()
         if let p = procID {
             AudioDeviceStop(device.id, p)
             AudioDeviceDestroyIOProcID(device.id, p)

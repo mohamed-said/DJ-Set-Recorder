@@ -320,6 +320,11 @@ func xone() throws {
     sleep(5)
     let r = input.session.stopRecording()!, p = input.session.takePeaks()
     check(abs(Double(r.frames) / input.sampleRate - 5) < 0.3 && r.lostFrames == 0, "5 s from the real mixer, nothing lost")
+    let m = input.meters?.snapshot()
+    check(m != nil && m!.master.count >= 50, "meters run alongside the recording on the real mixer")
+    for (i, ch) in (m?.channels ?? []).enumerated() {
+        print("  info  CH \(i + 1): peak \(Level.db(ch.level)) dBFS, max loudness \(ch.maxLoudness.map { String(format: "%.1f LUFS", $0) } ?? "none")")
+    }
     print("  info  peak on 11/12: \(20 * log10(max(p.left, 1e-9))) / \(20 * log10(max(p.right, 1e-9))) dBFS")
 }
 
@@ -462,7 +467,178 @@ func lifecycle() throws {
     check(last == nil, "50 sessions opened and closed, buffers released, double shutdown is safe")
 }
 
+func close(_ a: Double?, _ b: Double, within: Double = 0.1) -> Bool { a.map { abs($0 - b) <= within } ?? false }
+
+/// Interleaved stereo sine, same on both sides. `db` is its peak in dBFS.
+func sine(_ hz: Double, db: Double, seconds: Double, rate: Double) -> [Float] {
+    let a = pow(10, db / 20)
+    var out = [Float](repeating: 0, count: Int(seconds * rate) * 2)
+    for i in 0..<out.count / 2 {
+        let v = Float(a * sin(2 * .pi * hz * Double(i) / rate))
+        out[2 * i] = v; out[2 * i + 1] = v
+    }
+    return out
+}
+
+func measure(_ m: inout ChannelMeter, _ s: [Float]) { s.withUnsafeBufferPointer { m.process($0) } }
+
+func loudness() throws {
+    // The coefficients published in ITU-R BS.1770 for 48 kHz.
+    let k = Biquad.kWeighting(sampleRate: 48000)
+    let got = [k.shelf.b0, k.shelf.b1, k.shelf.b2, k.shelf.a1, k.shelf.a2, k.highPass.a1, k.highPass.a2]
+    let want = [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585,
+                -1.99004745483398, 0.99007225036621]
+    check(zip(got, want).allSatisfy { abs($0 - $1) < 1e-8 }, "K-weighting matches the published BS.1770 filters")
+
+    for rate in [44100.0, 48000, 96000] {
+        // EBU Tech 3341 cases 1 and 2: a stereo 1 kHz sine at -23 / -33 dBFS reads -23 / -33 LUFS.
+        for level in [-23.0, -33] {
+            var m = ChannelMeter(sampleRate: rate)
+            measure(&m, sine(1000, db: level, seconds: 5, rate: rate))
+            check(close(m.shortTerm, level) && close(m.reading.maxLoudness, level),
+                  "EBU sine at \(Int(level)) dBFS, \(rate / 1000) kHz: \(String(format: "%.2f", m.shortTerm ?? 0)) LUFS")
+        }
+        // EBU Tech 3341 case 9: alternating 1.34 s at -20 and 1.66 s at -30 holds -23 LUFS short-term.
+        var m = ChannelMeter(sampleRate: rate)
+        let cycle = sine(1000, db: -20, seconds: 1.34, rate: rate) + sine(1000, db: -30, seconds: 1.66, rate: rate)
+        for _ in 0..<5 { measure(&m, cycle) }
+        check(close(m.shortTerm, -23) && close(m.reading.maxLoudness, -23), "EBU 3-second window case at \(rate / 1000) kHz")
+    }
+
+    var m = ChannelMeter(sampleRate: 44100)
+    measure(&m, [Float](repeating: 0, count: 44100 * 2 * 5))
+    check(m.reading.maxPeak == nil && m.reading.maxLoudness == nil, "silence gives no reading")
+    var one = sine(1000, db: -12, seconds: 2.9, rate: 44100)
+    one[1001] = -0.75
+    measure(&m, one)
+    check(m.reading.maxPeak == 0.75 && m.reading.maxLoudness == nil, "max peak is exact, loudness waits for 3 s")
+    measure(&m, sine(1000, db: -12, seconds: 1, rate: 44100))
+    check(close(m.reading.maxLoudness, -12, within: 0.3), "leading silence doesn't drag the loudness down")
+    measure(&m, [Float](repeating: 0, count: 44100 * 2 * 9))
+    check(m.reading.maxLoudness != nil, "maximums survive 9 s of silence")
+    measure(&m, [Float](repeating: 0, count: 44100 * 2 * 2))
+    check(m.reading.maxPeak == nil && m.reading.maxLoudness == nil, "and reset after 10 s, ready for the next track")
+
+    // The same audio through ffmpeg's independent meter.
+    var seed: UInt64 = 1
+    var mix = sine(70, db: -9, seconds: 12, rate: 44100)
+    let hats = sine(9000, db: -18, seconds: 12, rate: 44100)
+    for i in mix.indices {
+        seed = seed &* 6364136223846793005 &+ 1
+        let envelope: Float = (i / 2 / 44100) % 5 < 2 ? 0.4 : 1
+        mix[i] = (mix[i] + hats[i] + (Float(seed >> 40) / 16_777_216 - 0.5) * 0.2) * envelope
+    }
+    var own = ChannelMeter(sampleRate: 44100)
+    measure(&own, mix)
+    let raw = tmp.appendingPathComponent("mix.f32")
+    try mix.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: raw)
+    let (code, out) = shell(["ffmpeg", "-nostats", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", raw.path,
+                             "-af", "ebur128", "-f", "null", "-"])
+    if code == 127 { print("  skip  ffmpeg not installed") } else {
+        let theirs = out.split(separator: "\n").compactMap { line -> Double? in
+            guard line.contains("TARGET:"), let r = line.range(of: " S:") else { return nil }
+            return Double(line[r.upperBound...].split(separator: " ").first ?? "")
+        }.filter { $0 > -100 }.max()
+        check(theirs != nil && close(own.reading.maxLoudness, theirs!, within: 0.2),
+              "agrees with ffmpeg: \(String(format: "%.2f", own.reading.maxLoudness ?? 0)) vs \(theirs ?? 0) LUFS")
+    }
+}
+
+func compare() throws {
+    func r(_ l: Double?, _ p: Float? = 0.5) -> ChannelMeter.Reading { .init(maxPeak: p, maxLoudness: l) }
+    check(Comparison.of([r(-9), r(-15), r(-9.2), r(nil, nil)])
+            == [.loudest, .quieter(than: 0, db: 6), .matches(0), .noSignal], "channels are compared with the loudest one")
+    check(Comparison.of([r(nil), r(-20), r(nil, nil), r(nil, nil)])
+            == [.listening, .loudest, .noSignal, .noSignal], "a channel heard under 3 s isn't judged yet")
+}
+
+func bands() throws {
+    for (hz, name) in [(60.0, "low"), (900, "mid"), (9000, "high")] {
+        var m = BandMeter(sampleRate: 44100)
+        let b = sine(hz, db: -6, seconds: 1, rate: 44100).withUnsafeBufferPointer { m.process($0) }.last!
+        let all = ["low": Level.db(b.low), "mid": Level.db(b.mid), "high": Level.db(b.high)]
+        check(abs(all[name]! + 6) < 0.5 && all.filter { $0.key != name }.allSatisfy { $0.value < -20 },
+              "\(Int(hz)) Hz shows up in the \(name) band only")
+    }
+}
+
+/// One callback of 12 channels, each pair at its own constant-amplitude square wave.
+func push12(_ bank: MeterBank, levels: [Float], blocks: Int) {
+    var samples = [Float](repeating: 0, count: 441 * 12)
+    for i in 0..<441 { for c in 0..<12 { samples[i * 12 + c] = (i / 22 % 2 == 0 ? 1 : -1) * levels[c / 2] } }
+    for n in 0..<blocks {
+        samples.withUnsafeMutableBytes { b in
+            var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                mNumberChannels: 12, mDataByteSize: UInt32(b.count), mData: b.baseAddress))
+            var t = AudioTimeStamp(), out = AudioBufferList()
+            for capture in bank.captures { _ = rt_ioproc(0, &t, &list, &t, &out, &t, UnsafeMutableRawPointer(capture)) }
+        }
+        if n % 100 == 99 { settle(bank) }
+    }
+    settle(bank)
+}
+
+/// Waits until the meters have caught up, however slow the build.
+func settle(_ bank: MeterBank) {
+    var last = bank.snapshot()
+    var same = 0
+    while same < 3 {
+        usleep(100_000)
+        let now = bank.snapshot()
+        same = now == last ? same + 1 : 0
+        last = now
+    }
+}
+
+func meterbank() throws {
+    weak var gone: MeterBank?
+    autoreleasepool {
+        let bank = MeterBank(sampleRate: 44100)
+        gone = bank
+        //            CH1  CH2   CH3  CH4   9/10  master
+        push12(bank, levels: [0.5, 0.25, 0, 0.125, 0.9, 0.8], blocks: 400)
+        var s = bank.snapshot()
+        check(s.channels.map(\.maxPeak) == [0.5, 0.25, nil, 0.125], "each mixer channel reads its own USB pair")
+        check(s.master.count == 40 && close(s.headroom.map(Double.init), 1.94, within: 0.01) && s.lastClip == nil,
+              "master reads 11/12 and reports the room left")
+        let c = Comparison.of(s.channels)
+        check(c[0] == .loudest && c[2] == .noSignal, "comparison uses the channels only, not the louder master")
+        if case .quieter(0, let db) = c[1] { check(abs(db - 6.02) < 0.1, "half the level reads 6 dB quieter") }
+        else { check(false, "half the level reads 6 dB quieter") }
+        push12(bank, levels: [0, 0, 0, 0, 0, 1], blocks: 20)
+        s = bank.snapshot()
+        check(s.lastClip != nil && s.headroom == 0, "clipping on the master is noted")
+        bank.reset(channel: 0)
+        check(bank.snapshot().channels[0].maxPeak == nil && bank.snapshot().channels[1].maxPeak == 0.25, "one channel resets alone")
+        bank.resetAll()
+        check(bank.snapshot().channels.allSatisfy { $0.maxPeak == nil } && bank.snapshot().lastClip == nil, "reset all clears the lot")
+        push12(bank, levels: [0, 0, 0, 0, 0, 0.1], blocks: 3100)
+        check(bank.snapshot().master.count == MeterBank.historyBlocks, "history stays at 30 s")
+        bank.shutdown(); bank.shutdown()
+    }
+    usleep(200_000)
+    check(gone == nil, "meters are released, double shutdown is safe")
+}
+
+/// How much processor time the analysis needs. Not a pass/fail on exact numbers.
+func meterspeed() throws {
+    let audio = sine(440, db: -10, seconds: 60, rate: 44100)
+    var channels = (0..<4).map { _ in ChannelMeter(sampleRate: 44100) }
+    var bands = BandMeter(sampleRate: 44100)
+    let start = clock()
+    audio.withUnsafeBufferPointer { all in
+        for at in stride(from: 0, to: all.count, by: 8192) {
+            let part = UnsafeBufferPointer(rebasing: all[at..<min(at + 8192, all.count)])
+            for i in 0..<4 { channels[i].process(part) }
+            _ = bands.process(part)
+        }
+    }
+    let share = Double(clock() - start) / Double(CLOCKS_PER_SEC) / 60 * 100
+    check(share < 10, "analysis of 4 channels + master uses \(String(format: "%.2f", share))% of one core")
+}
+
 let groups: [String: () throws -> Void] = [
+    "loudness": loudness, "compare": compare, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
     "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,
     "exact": exact, "long": long, "large": large, "disk": disk, "gaps": gaps,
     "crash": crash, "unplug": unplug, "blackhole": blackhole, "xone": xone,

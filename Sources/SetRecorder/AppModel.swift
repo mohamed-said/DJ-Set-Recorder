@@ -2,8 +2,15 @@ import AppKit
 import AVFoundation
 import RecorderCore
 
+/// Kept apart from AppModel so that meter updates don't redraw the menu bar ten times a second.
+@MainActor final class MeterModel: ObservableObject {
+    @Published var snapshot = MeterBank.Snapshot()
+    @Published var available = false
+}
+
 @MainActor final class AppModel: ObservableObject {
     static let shared = AppModel()
+    let meterModel = MeterModel()
 
     @Published var recording = false
     @Published var waiting = false
@@ -18,6 +25,8 @@ import RecorderCore
     @Published var files: [URL] = []
     @Published var micDenied = false
     @Published var hotKeyFailed = false
+    /// Nil follows the system until the button is first used.
+    @Published private(set) var dark: Bool?
 
     private let recorder = Recorder {
         guard let d = AudioDevice.xone96() else { return nil }
@@ -30,6 +39,8 @@ import RecorderCore
     private var activity: NSObjectProtocol?
 
     func start() {
+        dark = UserDefaults.standard.object(forKey: "dark") as? Bool
+        applyAppearance()
         hoursLeft = recorder.hoursLeft // known even while permission is pending or denied
         AVCaptureDevice.requestAccess(for: .audio) { ok in
             DispatchQueue.main.async { ok ? self.begin() : (self.micDenied = true) }
@@ -50,10 +61,33 @@ import RecorderCore
         if recorder.wantsRecording {
             recorder.stop()
         } else {
+            recorder.input?.meters?.clearClip()
             recorder.record()
             lastSignal = Date()
         }
         refresh()
+    }
+
+    var isDark: Bool { dark ?? (NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua) }
+
+    func toggleAppearance() {
+        dark = !isDark
+        UserDefaults.standard.set(dark, forKey: "dark")
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        NSApp.appearance = dark.map { NSAppearance(named: $0 ? .darkAqua : .aqua)! }
+    }
+
+    func resetMeter(_ channel: Int) { recorder.input?.meters?.reset(channel: channel); refreshMeters() }
+    func resetMeters() { recorder.input?.meters?.resetAll(); refreshMeters() }
+
+    private func refreshMeters() {
+        let bank = recorder.input?.meters
+        let snapshot = bank?.snapshot() ?? MeterBank.Snapshot()
+        if meterModel.available != (bank != nil) { meterModel.available = bank != nil }
+        if meterModel.snapshot != snapshot { meterModel.snapshot = snapshot }
     }
 
     func raiseQuality() { recorder.reconnect(); refresh() }
@@ -75,6 +109,8 @@ import RecorderCore
         left = max(Self.db(p.left), left - 3)
         right = max(Self.db(p.right), right - 3)
         if recording { elapsed = recorder.elapsedSeconds }
+        // Measuring carries on regardless; only draw when there's a window to see it.
+        if NSApp.windows.contains(where: { $0.isVisible && $0.occlusionState.contains(.visible) }) { refreshMeters() }
     }
 
     private static func db(_ v: Float) -> Float { v > 0 ? max(-90, 20 * log10(v)) : -90 }

@@ -1,0 +1,122 @@
+import CRealtime
+import Foundation
+
+/// Meters for channels 1-4 and the master. Has its own buffers, fed by its own audio
+/// callbacks, so nothing here can touch the recording.
+public final class MeterBank {
+    /// Zero-based USB channel pairs: mixer channels 1-4, then the master on 11/12.
+    public static let pairs: [(left: UInt32, right: UInt32)] = [(0, 1), (2, 3), (4, 5), (6, 7), (10, 11)]
+    public static let historyBlocks = 300 // 30 s
+    static let headroomBlocks = 100       // 10 s
+
+    public struct Clip: Equatable {
+        public let date: Date
+        public let low, mid, high: Float
+    }
+
+    public struct Snapshot: Equatable {
+        public var channels = [ChannelMeter.Reading](repeating: .init(), count: 4)
+        /// Newest last.
+        public var master: [BandMeter.Block] = []
+        public var lastClip: Clip?
+        public init() {}
+
+        /// dB left before the recording clips, judged over the last 10 seconds.
+        public var headroom: Float? {
+            let peak = master.suffix(MeterBank.headroomBlocks).map(\.peak).max() ?? 0
+            return peak < Level.silence ? nil : max(0, -Level.db(peak))
+        }
+    }
+
+    /// Client data for rt_ioproc, one per entry in `pairs`.
+    public let captures: [OpaquePointer]
+
+    private let lock = NSLock() // guards the meters, `state` and `running`
+    private var channels: [ChannelMeter]
+    private var bands: BandMeter
+    private var state = Snapshot()
+    private var running = true
+    private let chunk = 4096
+    private let scratch: UnsafeMutablePointer<Float>
+    private let finished = DispatchSemaphore(value: 0)
+
+    public init(sampleRate: Double, capacityFrames: UInt32 = 1 << 18) {
+        captures = MeterBank.pairs.map { rt_create(capacityFrames, $0.left, $0.right)! }
+        channels = (0..<4).map { _ in ChannelMeter(sampleRate: sampleRate) }
+        bands = BandMeter(sampleRate: sampleRate)
+        scratch = .allocate(capacity: chunk * 2)
+        let t = Thread { [self] in
+            var alive = true
+            while alive {
+                autoreleasepool {
+                    var busy = false
+                    for i in captures.indices {
+                        let n = rt_read(captures[i], scratch, UInt32(chunk))
+                        if n == 0 { continue }
+                        if n == UInt32(chunk) { busy = true }
+                        analyse(i, UnsafeBufferPointer(start: scratch, count: Int(n) * 2))
+                    }
+                    lock.lock(); alive = running; lock.unlock()
+                    if alive && !busy { usleep(20_000) }
+                }
+            }
+            finished.signal()
+        }
+        t.qualityOfService = .utility
+        t.start()
+    }
+
+    /// The audio callbacks must be stopped before calling this. Safe to call more than once.
+    public func shutdown() {
+        lock.lock()
+        let wasRunning = running
+        running = false
+        lock.unlock()
+        if wasRunning { finished.wait() }
+    }
+
+    deinit {
+        captures.forEach { rt_destroy($0) }
+        scratch.deallocate()
+    }
+
+    public func snapshot() -> Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return state
+    }
+
+    public func reset(channel: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard channels.indices.contains(channel) else { return }
+        channels[channel].reset()
+        state.channels[channel] = channels[channel].reading
+    }
+
+    public func resetAll() {
+        for i in 0..<4 { reset(channel: i) }
+        clearClip()
+    }
+
+    public func clearClip() {
+        lock.lock(); defer { lock.unlock() }
+        state.lastClip = nil
+    }
+
+    private func analyse(_ index: Int, _ samples: UnsafeBufferPointer<Float>) {
+        lock.lock(); defer { lock.unlock() }
+        if index < channels.count {
+            channels[index].process(samples)
+            state.channels[index] = channels[index].reading
+            return
+        }
+        for block in bands.process(samples) {
+            state.master.append(block)
+            if block.peak >= Level.clip {
+                state.lastClip = Clip(date: Date(), low: block.low, mid: block.mid, high: block.high)
+            }
+        }
+        if state.master.count > MeterBank.historyBlocks {
+            state.master.removeFirst(state.master.count - MeterBank.historyBlocks)
+        }
+    }
+}

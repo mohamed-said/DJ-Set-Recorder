@@ -8,7 +8,12 @@ public protocol AudioInput: AnyObject {
     var isHealthy: Bool { get }
     var bitDepth: Int { get }
     var bestBitDepth: Int { get }
+    var meters: MeterBank? { get }
     func close()
+}
+
+public extension AudioInput {
+    var meters: MeterBank? { nil }
 }
 
 /// Everything the app does, minus the interface. Use from one thread; call checkHealth() about once a second.
