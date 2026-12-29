@@ -199,13 +199,14 @@ struct MainView: View {
                 }
                 Notices(model: model)
                 if model.profile.isExperimental { SetupPanel(model: model) }
-                BandPanel(snapshot: meters.snapshot)
+                BandPanel(snapshot: meters.snapshot, mixPeak: meters.mixPeak, reset: model.resetMixPeak)
                 ChannelPanel(profile: model.profile, snapshot: meters.snapshot, controls: meters.controls,
                              reset: model.resetMeter, resetAll: model.resetMeters)
                 if model.connected && !meters.available {
                     Text("The band and channel meters couldn't start. Recording still works.")
                         .font(.callout).foregroundStyle(.orange)
                 }
+                TracklistPanel(model: model)
                 Footer(model: model)
             }
             .padding(18)

@@ -17,6 +17,8 @@ public final class MeterBank {
         /// Newest last.
         public var master: [BandMeter.Block] = []
         public var lastClip: Clip?
+        /// The master's maxima since the last `resetMix`.
+        public var mix = ChannelMeter.Reading()
         public init() {}
 
         /// dB left before the recording clips, judged over the last 10 seconds.
@@ -33,6 +35,7 @@ public final class MeterBank {
     private let lock = NSLock() // guards the meters, `state` and `running`
     private var channels: [ChannelMeter]
     private var bands: BandMeter
+    private var mix: ChannelMeter
     private var state = Snapshot()
     private var running = true
     private let chunk = 4096
@@ -45,6 +48,7 @@ public final class MeterBank {
         captures = wanted.map { rt_create(capacityFrames, $0.1.left, $0.1.right)! }
         channels = (0..<4).map { _ in ChannelMeter(sampleRate: sampleRate) }
         bands = BandMeter(sampleRate: sampleRate)
+        mix = ChannelMeter(sampleRate: sampleRate, resetsOnSilence: false)
         scratch = .allocate(capacity: chunk * 2)
         let t = Thread { [self] in
             var alive = true
@@ -98,6 +102,12 @@ public final class MeterBank {
         clearClip()
     }
 
+    public func resetMix() {
+        lock.lock(); defer { lock.unlock() }
+        mix.reset()
+        state.mix = mix.reading
+    }
+
     public func clearClip() {
         lock.lock(); defer { lock.unlock() }
         state.lastClip = nil
@@ -110,6 +120,8 @@ public final class MeterBank {
             state.channels[index] = channels[index].reading
             return
         }
+        mix.process(samples)
+        state.mix = mix.reading
         for block in bands.process(samples) {
             state.master.append(block)
             if block.peak >= Level.clip {

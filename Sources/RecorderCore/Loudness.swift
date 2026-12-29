@@ -79,8 +79,11 @@ public struct ChannelMeter {
     private var count = 0, energy = 0.0, peak: Float = 0
     private var window: [Double] = []
     private var silentBlocks = 0
+    private let resetsOnSilence: Bool
 
-    public init(sampleRate: Double) {
+    /// `resetsOnSilence` suits a channel; a meter for a whole set keeps its maximum.
+    public init(sampleRate: Double, resetsOnSilence: Bool = true) {
+        self.resetsOnSilence = resetsOnSilence
         blockSize = max(1, Int((sampleRate / 10).rounded()))
         let k = Biquad.kWeighting(sampleRate: sampleRate)
         (shelfL, shelfR, highL, highR) = (k.shelf, k.shelf, k.highPass, k.highPass)
@@ -116,7 +119,7 @@ public struct ChannelMeter {
 
         if p < Level.silence {
             silentBlocks += 1
-            if silentBlocks >= ChannelMeter.resetBlocks { reset(); return }
+            if resetsOnSilence, silentBlocks >= ChannelMeter.resetBlocks { reset(); return }
         } else {
             silentBlocks = 0
         }
@@ -183,6 +186,29 @@ public struct BandMeter {
             i += 2
         }
         return done
+    }
+}
+
+/// The loudest the master has been over a whole set, and when. Outlives the meters,
+/// which are replaced whenever the mixer reconnects.
+public struct MixPeak: Equatable {
+    public private(set) var loudness: Double?
+    /// Seconds into the recording, if it was recording then.
+    public private(set) var loudnessAt: Double?
+    public private(set) var peak: Float?
+
+    public init() {}
+
+    public mutating func take(_ reading: ChannelMeter.Reading, at time: Double?) {
+        if let l = reading.maxLoudness, l > (loudness ?? -.infinity) { (loudness, loudnessAt) = (l, time) }
+        if let p = reading.maxPeak { peak = max(peak ?? 0, p) }
+    }
+
+    public var summary: String? {
+        guard let loudness, let peak else { return nil }
+        let when = loudnessAt.map { " at \(Tracklist.clock($0))" } ?? ""
+        let top = peak >= Level.clip ? "clipped" : String(format: "peak %.1f dB", Level.db(peak))
+        return String(format: "Loudest %.1f LUFS", loudness) + when + ", " + top
     }
 }
 

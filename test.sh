@@ -5,7 +5,7 @@ swift build -c release --product coretests 2>&1 | grep -E 'error|warning'
 [ "${PIPESTATUS[0]}" = 0 ] || exit 1
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 fail=0; pids=()
-groups=(exact long large disk gaps crash unplug health slowstop failedstart lifecycle loudness compare bands meterbank meterspeed profiles midi blackhole xone)
+groups=(exact long large disk gaps crash unplug health slowstop failedstart lifecycle loudness compare bands meterbank meterspeed profiles midi tracklist djlink blackhole xone)
 for g in "${groups[@]}"; do .build/release/coretests "$g" >"$out/$g" 2>&1 & pids+=($!); done
 for i in "${!groups[@]}"; do
   wait "${pids[$i]}" || { fail=1; echo "FAILED: ${groups[$i]}"; }

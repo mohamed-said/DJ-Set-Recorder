@@ -7,6 +7,7 @@ import RecorderCore
     @Published var snapshot = MeterBank.Snapshot()
     @Published var available = false
     @Published var controls = [ChannelControls](repeating: .init(), count: 4)
+    @Published var mixPeak = MixPeak()
 }
 
 @MainActor final class AppModel: ObservableObject {
@@ -43,6 +44,20 @@ import RecorderCore
     private let selection: Selection
     private let recorder: Recorder
     private var midi: MIDIMonitor?
+
+    /// Writes down what the players played, beside the recording.
+    @Published var tracklistEnabled = UserDefaults.standard.object(forKey: "tracklist") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(tracklistEnabled, forKey: "tracklist") }
+    }
+    @Published private(set) var tracklistStatus = ""
+    @Published private(set) var tracklistLines: [String] = []
+    private var link: DJLinkMonitor?
+    private var tracklist = Tracklist()
+    private var tracklistURL: URL?
+    private var tracklistText = ""
+    private var wasRecording = false
+    /// True after a set, so that what plays next doesn't count towards it.
+    private var mixPeakHeld = false
 
     private init() {
         let selection = Selection()
@@ -104,6 +119,7 @@ import RecorderCore
 
     private func begin() {
         guard timer == nil else { return }
+        link = DJLinkMonitor()
         startMIDI()
         recorder.checkHealth()
         refresh()
@@ -115,13 +131,17 @@ import RecorderCore
     func toggle() {
         guard timer != nil else { return }
         if recorder.wantsRecording {
+            updateMixPeak()
+            mixPeakHeld = true
             recorder.stop()
         } else {
+            resetMixPeak()
             recorder.input?.meters?.clearClip()
             recorder.record()
             lastSignal = Date()
         }
         refresh()
+        updateTracklist()
     }
 
     var isDark: Bool { dark ?? (NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua) }
@@ -139,6 +159,19 @@ import RecorderCore
     func resetMeter(_ channel: Int) { recorder.input?.meters?.reset(channel: channel); refreshMeters() }
     func resetMeters() { recorder.input?.meters?.resetAll(); refreshMeters() }
 
+    func resetMixPeak() {
+        recorder.input?.meters?.resetMix()
+        meterModel.mixPeak = MixPeak()
+        mixPeakHeld = false
+    }
+
+    private func updateMixPeak() {
+        guard !mixPeakHeld, let meters = recorder.input?.meters else { return }
+        var peak = meterModel.mixPeak
+        peak.take(meters.snapshot().mix, at: recorder.isWriting ? recorder.elapsedSeconds : nil)
+        if peak != meterModel.mixPeak { meterModel.mixPeak = peak }
+    }
+
     private func refreshMeters() {
         let bank = recorder.input?.meters
         let snapshot = bank?.snapshot() ?? MeterBank.Snapshot()
@@ -151,17 +184,73 @@ import RecorderCore
     func raiseQuality() { recorder.reconnect(); refresh() }
 
     func showFiles() {
-        let existing = files.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let existing = (files + [tracklistURL].compactMap { $0 }).filter { FileManager.default.fileExists(atPath: $0.path) }
         if !existing.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(existing); return }
         try? FileManager.default.createDirectory(at: Library.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(Library.folder)
     }
 
-    func shutdown() { timer?.invalidate(); midi?.close(); recorder.shutdown() }
+    func shutdown() {
+        timer?.invalidate()
+        midi?.close()
+        updateTracklist()
+        link?.shutdown()
+        recorder.shutdown()
+    }
+
+    /// Called once a second, and when recording starts or stops.
+    private func updateTracklist() {
+        guard let link else { return }
+        let active = recorder.wantsRecording && tracklistEnabled
+        link.setListening(tracklistEnabled) // off leaves the network ports to other apps
+        link.setJoined(active)
+        let seen = link.snapshot()
+
+        if recorder.wantsRecording, !wasRecording { // a new set
+            tracklist = Tracklist()
+            tracklistURL = nil
+            tracklistText = ""
+            tracklistLines = []
+        }
+        wasRecording = recorder.wantsRecording
+
+        // Times are positions in the audio, so they stand still while the mixer is away.
+        if active, recorder.isWriting { tracklist.update(at: recorder.elapsedSeconds, playing: seen.playing) }
+        tracklist.name(seen.tracks)
+        writeTracklist()
+
+        let count = seen.players.count
+        let players = count == 1 ? "1 player" : "\(count) players"
+        let status = switch seen.problem {
+        case .portsInUse: "Another app (rekordbox?) is using the player network."
+        case .noFreeNumber: "All four player numbers are taken, so track names can't be read."
+        case nil where count == 0: "No players found. Check the cable, and Local Network access in System Settings."
+        case nil: active ? "Listening to \(players)." : "\(players) found. The list starts when you record."
+        }
+        if status != tracklistStatus { tracklistStatus = status }
+    }
+
+    /// Rewritten whole on every change, so it's complete even after a crash. Track names
+    /// that arrive late are filled in.
+    private func writeTracklist() {
+        guard !tracklist.entries.isEmpty, let recording = recorder.files.first else { return }
+        let url = tracklistURL ?? Tracklist.url(for: recording)
+        let text = tracklist.text(title: recording.deletingPathExtension().lastPathComponent,
+                                  footer: meterModel.mixPeak.summary)
+        guard text != tracklistText else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            tracklistURL = url
+            tracklistText = text
+            tracklistLines = tracklist.entries.map(Tracklist.line)
+        } catch {
+            tracklistStatus = "Couldn't save the tracklist: \(error.localizedDescription)"
+        }
+    }
 
     private func tick() {
         ticks += 1
-        if ticks % 10 == 0 { recorder.checkHealth(); midi?.poll(); refresh() }
+        if ticks % 10 == 0 { recorder.checkHealth(); midi?.poll(); refresh(); updateMixPeak(); updateTracklist() }
         let p = recorder.input?.session.takePeaks() ?? (left: 0, right: 0)
         if max(p.left, p.right) > 0.001 { lastSignal = Date() } // -60 dBFS
         left = max(Self.db(p.left), left - 3)

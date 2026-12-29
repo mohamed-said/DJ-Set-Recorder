@@ -43,6 +43,8 @@ struct Panel<Content: View>: View {
 
 struct BandPanel: View {
     let snapshot: MeterBank.Snapshot
+    let mixPeak: MixPeak
+    let reset: () -> Void
 
     var body: some View {
         Panel {
@@ -52,11 +54,31 @@ struct BandPanel: View {
                 Spacer()
                 headroom
             }
+            loudest
             lane("High", "above 2.5 kHz", Palette.high, \.high)
             lane("Mid", "250 Hz – 2.5 kHz", Palette.mid, \.mid)
             lane("Low", "below 250 Hz", Palette.low, \.low)
             if let c = snapshot.lastClip { Text(describe(c)).font(.callout).foregroundStyle(Palette.bad) }
         }
+    }
+
+    private var loudest: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Loudest in the mix").font(.callout).foregroundStyle(.secondary)
+            Text(mixPeak.loudness.map { "\(signed($0)) LUFS" } ?? "—")
+                .font(.title2.weight(.semibold)).monospacedDigit()
+            if let at = mixPeak.loudnessAt {
+                Text("at \(Tracklist.clock(at))").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let p = mixPeak.peak {
+                Text(p >= Level.clip ? "Highest peak: clipped" : "Highest peak \(signed(Double(Level.db(p)))) dB")
+                    .font(.callout).monospacedDigit()
+                    .foregroundStyle(p >= Level.clip ? Palette.bad : Color.secondary)
+            }
+            Button("Reset", action: reset).controlSize(.small)
+        }
+        .help("The loudest 3 seconds of the master over the whole recording. It resets when you start recording.")
     }
 
     @ViewBuilder private var headroom: some View {
@@ -121,6 +143,32 @@ struct SetupPanel: View {
             }
             .pickerStyle(.segmented)
             .disabled(model.recording)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct TracklistPanel: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Panel {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Tracklist").font(.headline)
+                Text("from CDJs on the network").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Toggle("Keep a tracklist", isOn: $model.tracklistEnabled)
+                    .toggleStyle(.switch).controlSize(.small)
+            }
+            if model.tracklistEnabled {
+                Text(model.tracklistStatus).font(.callout).foregroundStyle(.secondary)
+                // The latest few; the file has them all.
+                ForEach(model.tracklistLines.suffix(4), id: \.self) {
+                    Text($0).font(.callout).monospacedDigit().lineLimit(1).truncationMode(.tail)
+                }
+                Text("A track is listed once it has played for \(Int(Tracklist.minimum)) seconds without stopping.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

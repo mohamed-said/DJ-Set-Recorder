@@ -615,6 +615,21 @@ func meterbank() throws {
         check(bank.snapshot().channels.allSatisfy { $0.maxPeak == nil } && bank.snapshot().lastClip == nil, "reset all clears the lot")
         push12(bank, levels: [0, 0, 0, 0, 0, 0.1], blocks: 3100)
         check(bank.snapshot().master.count == MeterBank.historyBlocks, "history stays at 30 s")
+        bank.resetMix()
+        push12(bank, levels: [0, 0, 0, 0, 0, 0.5], blocks: 400)
+        let loud = bank.snapshot().mix
+        push12(bank, levels: [0, 0, 0, 0, 0, 0], blocks: 1200) // well over 10 s of silence
+        push12(bank, levels: [0, 0, 0, 0, 0, 0.1], blocks: 400)
+        check(loud.maxLoudness != nil && bank.snapshot().mix.maxLoudness == loud.maxLoudness && bank.snapshot().mix.maxPeak == 0.5,
+              "the mix maximum survives silence and quieter parts")
+        bank.resetAll()
+        check(bank.snapshot().mix.maxPeak == 0.5, "resetting the channels leaves it")
+        var mix = MixPeak()
+        mix.take(.init(maxPeak: 0.5, maxLoudness: -8), at: 100)
+        mix.take(.init(maxPeak: 0.4, maxLoudness: -10), at: 200)
+        mix.take(.init(), at: 300) // fresh meters after a reconnect
+        check(mix.loudness == -8 && mix.loudnessAt == 100 && mix.peak == 0.5, "and a reconnect, with its time")
+        check(mix.summary == "Loudest -8.0 LUFS at 01:40, peak -6.0 dB", "and reads well in the tracklist")
         bank.shutdown(); bank.shutdown()
     }
     usleep(200_000)
@@ -736,7 +751,191 @@ func devices() throws {
     }
 }
 
+func tracklist() throws {
+    let a = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 10), b = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 11)
+    var list = Tracklist()
+    var t = 0.0
+    func run(_ seconds: Int, _ playing: [Int: TrackID]) {
+        for _ in 0..<seconds { list.update(at: t, playing: playing); t += 1 }
+    }
+    run(59, [1: a])
+    check(list.entries.isEmpty, "not listed before a minute of playing")
+    run(3, [1: a])
+    check(list.entries == [.init(start: 0, player: 1, track: a)], "then listed, timed from when it started")
+    list.name([a: TrackInfo(title: "First")]); list.name([a: TrackInfo(title: "Another stick")])
+    check(list.entries[0].info?.title == "First", "a name once written is never replaced")
+    run(40, [1: a, 2: b]); run(20, [1: a]) // a 40 s headphone preview
+    check(list.entries.count == 1, "a short preview isn't listed")
+    let mixedIn = t
+    run(30, [1: a, 2: b]); run(3, [1: a]); run(40, [1: a, 2: b])
+    check(list.entries.count == 2 && list.entries[1].start == mixedIn && list.entries[1].track == b, "a short pause doesn't restart the clock")
+    run(10, [:]); run(70, [2: b])
+    check(list.entries.count == 2, "carrying on with the same track doesn't list it twice")
+    run(10, [:]); run(70, [2: a])
+    check(list.entries.count == 3, "a new track on that player is listed")
+
+    let info = TrackInfo(title: "Title", artist: "Artist", key: "Am", bpm: 145)
+    check(Tracklist.line(.init(start: 3725, player: 1, track: a, info: info)) == "1:02:05  Artist - Title  [145 BPM, Am]", "a line reads well")
+    check(Tracklist.line(.init(start: 5, player: 3, track: a)) == "00:05  Unknown track (player 3)", "and says so when nothing is known")
+    check(DJLink.clean("a\nb\u{0}c\u{2028}d ") == "abcd", "names can't break the file apart")
+
+    let wav = tmp.appendingPathComponent("x Set.wav")
+    let first = Tracklist.url(for: wav)
+    try "keep".write(to: first, atomically: true, encoding: .utf8)
+    check(first.lastPathComponent == "x Set tracklist.txt" && Tracklist.url(for: wav) != first, "an existing list is never replaced")
+}
+
+/// A pretend player on this Mac: announces itself, reports a playing track, serves its database.
+func djlink() throws {
+    var ports = DJLinkMonitor.Ports()
+    let base = UInt16(30000 + getpid() % 20000)
+    ports.announce = base; ports.status = base + 1; ports.database = base + 2
+    let dbPort = base + 3
+
+    func sock(_ type: Int32, _ port: UInt16) -> Int32 {
+        let fd = socket(AF_INET, type, 0)
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, 4)
+        var a = address(port)
+        _ = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, 16) } }
+        if type == SOCK_STREAM { listen(fd, 4) }
+        return fd
+    }
+    func address(_ port: UInt16) -> sockaddr_in {
+        var a = sockaddr_in()
+        a.sin_len = 16; a.sin_family = sa_family_t(AF_INET); a.sin_port = port.bigEndian
+        a.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+        return a
+    }
+    func take(_ fd: Int32, _ n: Int) throws -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: n), done = 0
+        while done < n {
+            let got = out.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + done, n - done, 0) }
+            if got <= 0 { throw RecorderError("closed") }
+            done += got
+        }
+        return out
+    }
+    func give(_ fd: Int32, _ d: [UInt8]) { _ = d.withUnsafeBytes { send(fd, $0.baseAddress, d.count, 0) } }
+
+    // A reply with numbers and strings, as a player sends them.
+    func reply(_ kind: UInt32, _ args: [Any]) -> [UInt8] {
+        func num(_ v: UInt32) -> [UInt8] { [0x11] + withUnsafeBytes(of: v.bigEndian) { Array($0) } }
+        var tags = [UInt8](repeating: 0, count: 12), body: [UInt8] = []
+        for (i, a) in args.enumerated() {
+            if let s = a as? String {
+                tags[i] = 2
+                let units = Array(s.utf16) + [0]
+                body += [0x26] + withUnsafeBytes(of: UInt32(units.count).bigEndian) { Array($0) }
+                body += units.flatMap { [UInt8($0 >> 8), UInt8($0 & 255)] }
+            } else { tags[i] = 6; body += num(UInt32(a as! Int)) }
+        }
+        return num(0x872349ae) + num(1) + [0x10, UInt8(kind >> 8), UInt8(kind & 255), 0x0f, UInt8(args.count), 0x14, 0, 0, 0, 12] + tags + body
+    }
+    func item(_ type: Int, _ value: Int, _ text: String) -> [UInt8] {
+        reply(0x4101, [0, value, 0, text, 0, "", type, 0, 0, 0, 0, 0])
+    }
+
+    let query = sock(SOCK_STREAM, ports.database), db = sock(SOCK_STREAM, dbPort)
+    Thread.detachNewThread {
+        while true {
+            let c = accept(query, nil, nil)
+            if c < 0 { return }
+            _ = try? take(c, 19); give(c, [UInt8(dbPort >> 8), UInt8(dbPort & 255)]); close(c)
+        }
+    }
+    Thread.detachNewThread {
+        while true {
+            let c = accept(db, nil, nil)
+            if c < 0 { return }
+            do {
+                _ = try take(c, 5); give(c, [0x11, 0, 0, 0, 1])
+                func request() throws { _ = try DBServer.read { try take(c, $0) } }
+                try request(); give(c, reply(0x4000, [0, 4]))
+                try request(); give(c, reply(0x4000, [0x2002, 4]))
+                try request()
+                give(c, reply(0x4001, [1, 0]) + item(0x04, 10, "Tîtle\nTwo") + item(0x07, 1, "Artist")
+                        + item(0x0d, 14550, "") + item(0x0f, 2, "Am") + reply(0x4201, []))
+            } catch {}
+            close(c)
+        }
+    }
+    defer { close(query); close(db) }
+
+    let monitor = DJLinkMonitor.loopback(ports: ports)
+    defer { monitor.shutdown() }
+    let out = socket(AF_INET, SOCK_DGRAM, 0)
+    defer { close(out) }
+    func post(_ d: [UInt8], _ port: UInt16) {
+        var a = address(port)
+        _ = withUnsafePointer(to: &a) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(out, d, d.count, 0, $0, 16) }
+        }
+    }
+    var alive = DJLink.keepAlive(player: 1, mac: [2, 0, 0, 0, 0, 2], ip: [127, 0, 0, 1])
+    alive.replaceSubrange(0x0c..<0x17, with: Array("XDJ-700\0\0\0\0".utf8))
+    var status = [UInt8](repeating: 0, count: 284)
+    status.replaceSubrange(0..<11, with: Array("Qspt1WmJOL".utf8) + [0x0a])
+    status[0x21] = 1; status[0x28] = 1; status[0x29] = 3; status[0x2a] = 1; status[0x2f] = 10; status[0x7b] = 3
+    func pump(_ seconds: Double, until done: () -> Bool = { false }) {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end && !done() { post(alive, ports.announce); post(status, ports.status); usleep(100_000) }
+    }
+
+    usleep(300_000)
+    pump(1)
+    var s = monitor.snapshot()
+    check(s.players == [1] && s.joinedAs == nil && s.playing.isEmpty, "until recording it only listens")
+    monitor.setJoined(true)
+    pump(8) { !monitor.snapshot().tracks.isEmpty }
+    s = monitor.snapshot()
+    let track = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 10)
+    check(s.joinedAs == 4 && s.playing == [1: track], "joins as player 4 and sees what's playing")
+    check(s.tracks[track] == TrackInfo(title: "TîtleTwo", artist: "Artist", key: "Am", bpm: 145.5), "fetches title, artist, key and tempo")
+
+    // Junk on the network must be ignored, not crash anything.
+    var random = SystemRandomNumberGenerator()
+    for _ in 0..<500 {
+        var junk = (0..<Int.random(in: 0...600, using: &random)).map { _ in UInt8.random(in: 0...255, using: &random) }
+        post(junk, ports.announce); post(junk, ports.status)
+        if junk.count > 11 { junk.replaceSubrange(0..<11, with: Array("Qspt1WmJOL".utf8) + [0x0a]) }
+        post(junk, ports.status)
+        _ = DJLink.status(junk); _ = DJLink.announcement(junk)
+        var at = 0
+        _ = try? DBServer.read { n in
+            guard at + n <= junk.count else { throw RecorderError("end") }
+            defer { at += n }
+            return Array(junk[at..<at + n])
+        }
+    }
+    check(monitor.snapshot().players.contains(1), "junk packets are ignored")
+    monitor.setJoined(false)
+    usleep(500_000)
+    check(monitor.snapshot().joinedAs == nil, "leaves when recording stops")
+    monitor.setListening(false)
+    usleep(500_000)
+    let other = sock(SOCK_DGRAM, ports.announce)
+    var exclusive = address(ports.announce), length = socklen_t(16)
+    _ = withUnsafeMutablePointer(to: &exclusive) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(other, $0, &length) } }
+    check(exclusive.sin_port == ports.announce.bigEndian && monitor.snapshot().players.isEmpty, "switched off, it frees the port")
+    close(other)
+    monitor.shutdown(); monitor.shutdown()
+}
+
+/// Not a test: what the real players say right now. Joins for a few seconds.
+func link() throws {
+    let monitor = DJLinkMonitor()
+    defer { monitor.shutdown() }
+    monitor.setJoined(true)
+    sleep(9)
+    let s = monitor.snapshot()
+    print("  players \(s.players), joined as \(s.joinedAs.map(String.init) ?? "-"), problem \(String(describing: s.problem))")
+    print("  playing \(s.playing.keys.sorted())")
+    for (id, t) in s.tracks { print("  loaded: \(t.artist) - \(t.title)  [\(t.bpm ?? 0) BPM, \(t.key)]  id \(id.id)") }
+}
+
 let groups: [String: () throws -> Void] = [
+    "tracklist": tracklist, "djlink": djlink, "link": link,
     "profiles": profiles, "midi": midi, "devices": devices,
     "loudness": loudness, "compare": compare, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
     "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,

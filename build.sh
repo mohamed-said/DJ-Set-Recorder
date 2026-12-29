@@ -22,6 +22,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Set Recorder reads the names of the tracks on your CDJs to write a tracklist.</string>
 <key>NSMicrophoneUsageDescription</key><string>Set Recorder records the master mix from your DJ mixer. It never uses your Mac's microphone.</string>
 </dict></plist>
 P
