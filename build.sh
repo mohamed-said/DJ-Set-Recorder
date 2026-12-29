@@ -22,7 +22,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Set Recorder records the master mix from your Xone:96. It never uses your Mac's microphone.</string>
+<key>NSMicrophoneUsageDescription</key><string>Set Recorder records the master mix from your DJ mixer. It never uses your Mac's microphone.</string>
 </dict></plist>
 P
 cat > "$staging/entitlements.plist" <<'P'

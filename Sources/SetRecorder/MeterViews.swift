@@ -104,8 +104,32 @@ struct BandPanel: View {
     }
 }
 
+/// How to set up a mixer that needs it, shown for experimental ones.
+struct SetupPanel: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let free = model.recordChannel
+        let others = (1...4).filter { $0 != free + 1 }.map { "CH\($0)" }.joined(separator: ", ")
+        Panel {
+            Text("Experimental: not yet tried on a real \(model.profile.name)")
+                .font(.headline).foregroundStyle(Palette.warn)
+            Text("In Pioneer's settings utility, under Mixer Output, set \(others) to their Timecode input (CD/LINE or DIGITAL, matching how each player is connected) and CH\(free + 1) to REC OUT.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Picker("Feed used for recording", selection: Binding(get: { free }, set: model.selectRecordChannel)) {
+                ForEach(0..<4) { Text("CH \($0 + 1)").tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(model.recording)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct ChannelPanel: View {
+    let profile: MixerProfile
     let snapshot: MeterBank.Snapshot
+    let controls: [ChannelControls]
     let reset: (Int) -> Void
     let resetAll: () -> Void
 
@@ -118,10 +142,17 @@ struct ChannelPanel: View {
                 Spacer()
                 Button("Reset maximums", action: resetAll)
             }
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
                 ForEach(0..<snapshot.channels.count, id: \.self) { i in
-                    column(i, snapshot.channels[i], comparisons[i])
+                    if profile.channels[i] == nil { unmetered(i) }
+                    else { column(i, snapshot.channels[i], comparisons[i]) }
                 }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            if profile.reportsControls && controls.allSatisfy({ $0 == ChannelControls() }) {
+                Text("To see trim, EQ and fader positions, turn on MIDI on the mixer, then hold its START/STOP button for a second.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -150,12 +181,44 @@ struct ChannelPanel: View {
             Text(r.maxLoudness.map { "\(signed($0)) LUFS" } ?? "—")
                 .font(.title3.weight(.semibold)).monospacedDigit()
             advice(c)
+            if profile.reportsControls { positions(i < controls.count ? controls[i] : ChannelControls()) }
             Button("Reset") { reset(i) }.controlSize(.small)
                 .accessibilityLabel("Reset channel \(i + 1)")
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.vertical, 10)
         .background(Palette.well, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// The channel whose feed carries the recording.
+    private func unmetered(_ i: Int) -> some View {
+        VStack(spacing: 8) {
+            Text("CH \(i + 1)").font(.headline)
+            Spacer()
+            Text("Used for recording").font(.callout.weight(.medium))
+            Text("Not metered").font(.caption)
+            Spacer()
+        }
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, 10)
+        .background(Palette.well.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// Where the knobs are, as a share of their travel. The mixer doesn't say what that is in dB.
+    private func positions(_ c: ChannelControls) -> some View {
+        func pct(_ v: UInt8?) -> String { v.map { "\(Int((Double($0) / 127 * 100).rounded()))%" } ?? "—" }
+        let rows = [("Trim", c.trim), ("High", c.high), ("Mid", c.mid), ("Low", c.low), ("Fader", c.fader)]
+        return Grid(horizontalSpacing: 10, verticalSpacing: 1) {
+            ForEach(rows, id: \.0) { name, value in
+                GridRow {
+                    Text(name).foregroundStyle(.secondary).gridColumnAlignment(.leading)
+                    Text(pct(value)).monospacedDigit().gridColumnAlignment(.trailing)
+                }
+            }
+        }
+        .font(.caption)
     }
 
     private func advice(_ c: Comparison) -> some View {

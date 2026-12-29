@@ -4,8 +4,6 @@ import Foundation
 /// Meters for channels 1-4 and the master. Has its own buffers, fed by its own audio
 /// callbacks, so nothing here can touch the recording.
 public final class MeterBank {
-    /// Zero-based USB channel pairs: mixer channels 1-4, then the master on 11/12.
-    public static let pairs: [(left: UInt32, right: UInt32)] = [(0, 1), (2, 3), (4, 5), (6, 7), (10, 11)]
     public static let historyBlocks = 300 // 30 s
     static let headroomBlocks = 100       // 10 s
 
@@ -28,8 +26,9 @@ public final class MeterBank {
         }
     }
 
-    /// Client data for rt_ioproc, one per entry in `pairs`.
+    /// Client data for rt_ioproc, one per metered pair.
     public let captures: [OpaquePointer]
+    private let targets: [Int] // the channel each capture feeds; 4 is the master
 
     private let lock = NSLock() // guards the meters, `state` and `running`
     private var channels: [ChannelMeter]
@@ -40,8 +39,10 @@ public final class MeterBank {
     private let scratch: UnsafeMutablePointer<Float>
     private let finished = DispatchSemaphore(value: 0)
 
-    public init(sampleRate: Double, capacityFrames: UInt32 = 1 << 18) {
-        captures = MeterBank.pairs.map { rt_create(capacityFrames, $0.left, $0.right)! }
+    public init(sampleRate: Double, layout: MixerProfile = .xone96, capacityFrames: UInt32 = 1 << 18) {
+        let wanted = (layout.channels + [layout.master]).enumerated().compactMap { i, pair in pair.map { (i, $0) } }
+        targets = wanted.map { $0.0 }
+        captures = wanted.map { rt_create(capacityFrames, $0.1.left, $0.1.right)! }
         channels = (0..<4).map { _ in ChannelMeter(sampleRate: sampleRate) }
         bands = BandMeter(sampleRate: sampleRate)
         scratch = .allocate(capacity: chunk * 2)
@@ -54,7 +55,7 @@ public final class MeterBank {
                         let n = rt_read(captures[i], scratch, UInt32(chunk))
                         if n == 0 { continue }
                         if n == UInt32(chunk) { busy = true }
-                        analyse(i, UnsafeBufferPointer(start: scratch, count: Int(n) * 2))
+                        analyse(targets[i], UnsafeBufferPointer(start: scratch, count: Int(n) * 2))
                     }
                     lock.lock(); alive = running; lock.unlock()
                     if alive && !busy { usleep(20_000) }

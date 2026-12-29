@@ -35,12 +35,15 @@ public struct AudioDevice: Equatable {
     }
 
     /// The physical mixer, never an aggregate device that contains it.
-    public static func xone96() -> AudioDevice? {
+    public static func find(_ profile: MixerProfile) -> AudioDevice? {
         all().filter {
-            let n = $0.name.uppercased()
-            return n.contains("XONE") && n.contains("96") && $0.isUSB && $0.inputChannels >= 12
+            profile.matches(deviceName: $0.name) && !$0.isCombined && $0.inputChannels >= profile.inputsNeeded
+                // A vendor driver, as Pioneer's is, may not report itself as plain USB.
+                && (profile.model != .xone96 || $0.isUSB)
         }.sorted { $0.name < $1.name }.first
     }
+
+    public static func xone96() -> AudioDevice? { find(.xone96) }
 
     public static func named(_ name: String) -> AudioDevice? { all().first { $0.name == name } }
 
@@ -50,6 +53,8 @@ public struct AudioDevice: Equatable {
         guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, &v) == noErr else { return "" }
         return (v?.takeRetainedValue() as String?) ?? ""
     }
+    public var transport: UInt32 { AudioDevice.value(id, kAudioDevicePropertyTransportType, UInt32(0)) ?? 0 }
+    var isCombined: Bool { transport == kAudioDeviceTransportTypeAggregate || transport == kAudioDeviceTransportTypeVirtual }
     var isUSB: Bool { AudioDevice.value(id, kAudioDevicePropertyTransportType, UInt32(0)) == kAudioDeviceTransportTypeUSB }
     public var isAlive: Bool { AudioDevice.value(id, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1 }
     public var isInUse: Bool { AudioDevice.value(id, kAudioDevicePropertyDeviceIsRunningSomewhere, UInt32(0)) == 1 }
@@ -106,7 +111,15 @@ public final class LiveInput: AudioInput {
     public private(set) var meters: MeterBank?
     private var meterProcs: [AudioDeviceIOProcID] = []
 
-    public init(device: AudioDevice, left: UInt32, right: UInt32) throws {
+    private let layout: MixerProfile
+
+    public convenience init(device: AudioDevice, profile: MixerProfile) throws {
+        try self.init(device: device, left: profile.master.left, right: profile.master.right, layout: profile)
+    }
+
+    /// `left`/`right` are recorded; `layout` says what the meters listen to.
+    public init(device: AudioDevice, left: UInt32, right: UInt32, layout: MixerProfile = .xone96) throws {
+        self.layout = layout
         self.device = device
         let rate = device.sampleRate
         sampleRate = rate
@@ -124,8 +137,8 @@ public final class LiveInput: AudioInput {
     }
 
     private func startMeters() {
-        guard device.inputChannels > Int(MeterBank.pairs.map(\.right).max()!) else { return }
-        let bank = MeterBank(sampleRate: sampleRate)
+        guard device.inputChannels >= layout.inputsNeeded else { return }
+        let bank = MeterBank(sampleRate: sampleRate, layout: layout)
         meters = bank
         for capture in bank.captures {
             var p: AudioDeviceIOProcID?

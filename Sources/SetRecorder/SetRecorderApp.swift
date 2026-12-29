@@ -63,7 +63,15 @@ struct StatusRow: View {
     var body: some View {
         HStack {
             Circle().fill(model.connected ? .green : .orange).frame(width: 8, height: 8)
-            Text(model.connected ? "Xone:96" : "Xone:96 not connected")
+            Menu(model.connected ? model.profile.model.menuName : "\(model.profile.model.menuName) · not connected") {
+                Picker("Mixer", selection: Binding(get: { model.profile.model }, set: model.select)) {
+                    ForEach(MixerProfile.Model.allCases) { Text($0.menuName).tag($0) }
+                }
+                .pickerStyle(.inline)
+            }
+            .fixedSize()
+            .disabled(model.recording)
+            .help(model.recording ? "Stop recording to change mixer" : "Choose your mixer")
             Spacer()
             Text(model.format).foregroundStyle(.secondary)
             Button(action: model.toggleAppearance) {
@@ -177,14 +185,16 @@ struct MainView: View {
                 HStack(spacing: 18) {
                     Text(model.clock).font(.system(size: 46, weight: .medium, design: .rounded)).monospacedDigit()
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Master (USB 11/12)").font(.caption).foregroundStyle(.secondary)
+                        Text("\(model.profile.model == .xone96 ? "Master" : "REC OUT") (\(model.profile.master.label))").font(.caption).foregroundStyle(.secondary)
                         MasterMeters(model: model)
                     }
                     RecordButton(model: model).frame(width: 150)
                 }
                 Notices(model: model)
+                if model.profile.isExperimental { SetupPanel(model: model) }
                 BandPanel(snapshot: meters.snapshot)
-                ChannelPanel(snapshot: meters.snapshot, reset: model.resetMeter, resetAll: model.resetMeters)
+                ChannelPanel(profile: model.profile, snapshot: meters.snapshot, controls: meters.controls,
+                             reset: model.resetMeter, resetAll: model.resetMeters)
                 if model.connected && !meters.available {
                     Text("The band and channel meters couldn't start. Recording still works.")
                         .font(.callout).foregroundStyle(.orange)

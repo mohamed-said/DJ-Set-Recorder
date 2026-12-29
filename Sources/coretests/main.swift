@@ -1,5 +1,6 @@
 import CRealtime
 import CoreAudio
+import CoreMIDI
 import Foundation
 import RecorderCore
 
@@ -637,7 +638,106 @@ func meterspeed() throws {
     check(share < 10, "analysis of 4 channels + master uses \(String(format: "%.2f", share))% of one core")
 }
 
+func profiles() throws {
+    let x = MixerProfile.xone96
+    check(x.master == StereoPair(10, 11) && x.channels.compactMap { $0?.left } == [0, 2, 4, 6] && x.inputsNeeded == 12,
+          "Xone:96 records 11/12 and meters channels on 1-8")
+    for free in 0..<4 {
+        let d = MixerProfile.djm900nxs(recordChannel: free)
+        check(d.master == StereoPair(UInt32(free * 2), UInt32(free * 2 + 1)) && d.channels[free] == nil
+              && d.channels.compactMap { $0 }.count == 3 && !d.channels.contains(d.master),
+              "DJM recording on CH\(free + 1)'s feed meters the other three")
+    }
+    let d = MixerProfile.djm900nxs(recordChannel: 9)
+    check(d.channels[3] == nil && d.inputsNeeded == 8, "an impossible saved choice falls back safely")
+    check(d.matches(deviceName: "DJM-900nexus") && d.matches(deviceName: "DJM-900NXS")
+          && !d.matches(deviceName: "DJM-900NXS2") && !d.matches(deviceName: "XONE 96 USB 1") && !x.matches(deviceName: "DJM-900nexus"),
+          "each profile picks only its own mixer, not the nexus 2")
+    check(MixerProfile.Model.djm900nxs.menuName == "DJM-900 nexus (exp)" && MixerProfile.Model.xone96.menuName == "Xone:96",
+          "only the untried mixer is marked experimental")
+
+    // Four feeds with REC OUT on CH2's: levels must land on the right channels.
+    let bank = MeterBank(sampleRate: 44100, layout: .djm900nxs(recordChannel: 1))
+    var samples = [Float](repeating: 0, count: 441 * 8)
+    for i in 0..<441 { for c in 0..<8 { samples[i * 8 + c] = [0.5, 0.8, 0.25, 0.125][c / 2] } }
+    for _ in 0..<40 {
+        samples.withUnsafeMutableBytes { b in
+            var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                mNumberChannels: 8, mDataByteSize: UInt32(b.count), mData: b.baseAddress))
+            var t = AudioTimeStamp(), out = AudioBufferList()
+            for c in bank.captures { _ = rt_ioproc(0, &t, &list, &t, &out, &t, UnsafeMutableRawPointer(c)) }
+        }
+    }
+    settle(bank)
+    let s = bank.snapshot()
+    check(s.channels.map(\.maxPeak) == [0.5, nil, 0.25, 0.125] && s.master.map(\.peak).max() == 0.8,
+          "REC OUT is the master and its channel stays empty")
+    bank.shutdown()
+}
+
+func midi() throws {
+    var c = [ChannelControls](repeating: .init(), count: 4)
+    ChannelControls.apply(status: 0xB0, controller: 0x01, value: 64, to: &c)
+    ChannelControls.apply(status: 0xB5, controller: 0x14, value: 127, to: &c) // another MIDI channel
+    ChannelControls.apply(status: 0xB0, controller: 0x5C, value: 10, to: &c)
+    ChannelControls.apply(status: 0x90, controller: 0x06, value: 99, to: &c)  // a note, not a control
+    ChannelControls.apply(status: 0xB0, controller: 0x18, value: 99, to: &c)  // master level
+    ChannelControls.apply(status: 0xB0, controller: 0x06, value: 200, to: &c) // not a MIDI value
+    var want = [ChannelControls](repeating: .init(), count: 4)
+    want[0].trim = 64; want[3].fader = 127; want[3].mid = 10
+    check(c == want, "trim, EQ and fader messages land on the right channel, the rest are ignored")
+
+    // Through CoreMIDI, from a pretend mixer.
+    var client = MIDIClientRef(), source = MIDIEndpointRef()
+    let name = "DJM-900nexus coretests \(getpid())"
+    guard MIDIClientCreateWithBlock("coretests" as CFString, &client, nil) == noErr,
+          MIDISourceCreateWithProtocol(client, name as CFString, ._1_0, &source) == noErr else {
+        print("  skip  CoreMIDI unavailable"); return
+    }
+    defer { MIDIClientDispose(client) }
+    usleep(300_000)
+    guard let monitor = MIDIMonitor(sourceNamed: { $0.contains(name) }) else { check(false, "MIDI monitor starts"); return }
+    usleep(300_000)
+    var list = MIDIEventList()
+    let first = MIDIEventListInit(&list, ._1_0)
+    var words: [UInt32] = [0x20B0_0100 | 100, 0x20B0_1100 | 5]
+    _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, first, 0, words.count, &words)
+    MIDIReceivedEventList(source, &list)
+    for _ in 0..<50 where monitor.controls[0].fader == nil { usleep(20_000) }
+    check(monitor.controls[0].trim == 100 && monitor.controls[0].fader == 5, "positions arrive through CoreMIDI")
+    MIDIEndpointDispose(source)
+    for _ in 0..<50 where monitor.controls[0].trim != nil { usleep(100_000); RunLoop.current.run(until: Date()); monitor.poll() }
+    check(monitor.controls[0] == ChannelControls(), "and are forgotten when the mixer goes")
+    monitor.close(); monitor.close()
+}
+
+/// Not a test: run it with a new mixer plugged in to see what macOS gets from it.
+func devices() throws {
+    for d in AudioDevice.all() where d.inputChannels > 0 {
+        let t = withUnsafeBytes(of: d.transport.bigEndian) { String(decoding: $0, as: UTF8.self) }
+        print("  audio  \"\(d.name)\": \(d.inputChannels) inputs, \(d.sampleRate) Hz, \(d.bitDepth)-bit (\(d.bestBitDepth) available), transport \(t)")
+    }
+    for i in 0..<MIDIGetNumberOfSources() {
+        var n: Unmanaged<CFString>?
+        MIDIObjectGetStringProperty(MIDIGetSource(i), kMIDIPropertyDisplayName, &n)
+        print("  midi   \"\((n?.takeRetainedValue() as String?) ?? "")\"")
+    }
+    for model in MixerProfile.Model.allCases {
+        guard let d = AudioDevice.find(.of(model)) else { print("  \(model.name): not found"); continue }
+        print("  \(model.name): found. Play something on one player at a time and note which feed moves.")
+        for first in stride(from: 0, to: d.inputChannels - 1, by: 2) {
+            let input = try LiveInput(device: d, left: UInt32(first), right: UInt32(first + 1))
+            usleep(100_000); _ = input.session.takePeaks()
+            sleep(2)
+            let p = input.session.takePeaks()
+            print(String(format: "    USB %d/%d: %.1f / %.1f dBFS", first + 1, first + 2, Level.db(p.left), Level.db(p.right)))
+            input.close()
+        }
+    }
+}
+
 let groups: [String: () throws -> Void] = [
+    "profiles": profiles, "midi": midi, "devices": devices,
     "loudness": loudness, "compare": compare, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
     "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,
     "exact": exact, "long": long, "large": large, "disk": disk, "gaps": gaps,

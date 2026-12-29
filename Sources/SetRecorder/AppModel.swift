@@ -6,6 +6,7 @@ import RecorderCore
 @MainActor final class MeterModel: ObservableObject {
     @Published var snapshot = MeterBank.Snapshot()
     @Published var available = false
+    @Published var controls = [ChannelControls](repeating: .init(), count: 4)
 }
 
 @MainActor final class AppModel: ObservableObject {
@@ -28,10 +29,64 @@ import RecorderCore
     /// Nil follows the system until the button is first used.
     @Published private(set) var dark: Bool?
 
-    private let recorder = Recorder {
-        guard let d = AudioDevice.xone96() else { return nil }
-        d.raiseBitDepthIfIdle()
-        return try LiveInput(device: d, left: 10, right: 11) // zero-based, so USB 11/12
+    /// Shared with the closure that opens the input.
+    private final class Selection {
+        var profile: MixerProfile
+        init() {
+            let d = UserDefaults.standard
+            let model = d.string(forKey: "mixer").flatMap(MixerProfile.Model.init) ?? .xone96
+            profile = .of(model, recordChannel: d.object(forKey: "recordChannel") as? Int ?? 3)
+        }
+    }
+
+    @Published private(set) var profile: MixerProfile
+    private let selection: Selection
+    private let recorder: Recorder
+    private var midi: MIDIMonitor?
+
+    private init() {
+        let selection = Selection()
+        self.selection = selection
+        profile = selection.profile
+        recorder = Recorder {
+            guard let d = AudioDevice.find(selection.profile) else { return nil }
+            d.raiseBitDepthIfIdle()
+            return try LiveInput(device: d, profile: selection.profile)
+        }
+        recorder.mixerName = profile.name
+    }
+
+    var recordChannel: Int {
+        profile.channels.firstIndex(of: nil) ?? UserDefaults.standard.object(forKey: "recordChannel") as? Int ?? 3
+    }
+
+    func select(_ model: MixerProfile.Model) {
+        UserDefaults.standard.set(model.rawValue, forKey: "mixer")
+        apply(.of(model, recordChannel: recordChannel))
+    }
+
+    func selectRecordChannel(_ channel: Int) {
+        UserDefaults.standard.set(channel, forKey: "recordChannel")
+        apply(.of(profile.model, recordChannel: channel))
+    }
+
+    /// The mixer can't be changed while recording: it would cut the set.
+    private func apply(_ new: MixerProfile) {
+        guard !recorder.wantsRecording, new != profile else { return }
+        profile = new
+        selection.profile = new
+        recorder.mixerName = new.name
+        startMIDI()
+        if timer != nil { recorder.reconnect(); refresh(); refreshMeters() }
+    }
+
+    private func startMIDI() {
+        midi?.close()
+        midi = nil
+        meterModel.controls = .init(repeating: .init(), count: 4)
+        guard profile.reportsControls else { return }
+        let profile = profile
+        midi = MIDIMonitor { profile.matches(deviceName: $0) }
     }
     private var timer: Timer?
     private var ticks = 0
@@ -49,6 +104,7 @@ import RecorderCore
 
     private func begin() {
         guard timer == nil else { return }
+        startMIDI()
         recorder.checkHealth()
         refresh()
         let t = Timer(timeInterval: 0.1, repeats: true) { _ in MainActor.assumeIsolated { self.tick() } }
@@ -88,6 +144,8 @@ import RecorderCore
         let snapshot = bank?.snapshot() ?? MeterBank.Snapshot()
         if meterModel.available != (bank != nil) { meterModel.available = bank != nil }
         if meterModel.snapshot != snapshot { meterModel.snapshot = snapshot }
+        let controls = midi?.controls ?? .init(repeating: .init(), count: 4)
+        if meterModel.controls != controls { meterModel.controls = controls }
     }
 
     func raiseQuality() { recorder.reconnect(); refresh() }
@@ -99,11 +157,11 @@ import RecorderCore
         NSWorkspace.shared.open(Library.folder)
     }
 
-    func shutdown() { timer?.invalidate(); recorder.shutdown() }
+    func shutdown() { timer?.invalidate(); midi?.close(); recorder.shutdown() }
 
     private func tick() {
         ticks += 1
-        if ticks % 10 == 0 { recorder.checkHealth(); refresh() }
+        if ticks % 10 == 0 { recorder.checkHealth(); midi?.poll(); refresh() }
         let p = recorder.input?.session.takePeaks() ?? (left: 0, right: 0)
         if max(p.left, p.right) > 0.001 { lastSignal = Date() } // -60 dBFS
         left = max(Self.db(p.left), left - 3)
@@ -134,7 +192,7 @@ import RecorderCore
             }
             if recording {
                 if Date().timeIntervalSince(lastSignal) > 15 {
-                    w.append("No sound on USB 11/12. Check that the mixer's USB 11/12 switch is set to MST.")
+                    w.append(silenceHint)
                 }
                 if recorder.clippedSamples > 0 { w.append("The signal has clipped. Lower the channel levels.") }
             }
@@ -148,6 +206,13 @@ import RecorderCore
         } else if !recording, let a = activity {
             ProcessInfo.processInfo.endActivity(a)
             activity = nil
+        }
+    }
+
+    private var silenceHint: String {
+        switch profile.model {
+        case .xone96: "No sound on USB 11/12. Check that the mixer's USB 11/12 switch is set to MST."
+        case .djm900nxs: "No sound on \(profile.master.label). In Pioneer's settings utility, set that feed to REC OUT."
         }
     }
 

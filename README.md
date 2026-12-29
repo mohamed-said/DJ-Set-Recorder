@@ -6,14 +6,24 @@ A small macOS app for recording DJ sets straight from the mixer. Press Record (o
 
 ## Supported hardware
 
-- **Mixer:** Allen & Heath Xone:96 only
-- **Computer:** macOS 14 or later only
+| Mixer | Status |
+| --- | --- |
+| Allen & Heath Xone:96 | Supported |
+| Pioneer DJ DJM-900 nexus (not nexus 2) | **Experimental:** built from the manual, never tried on the mixer |
 
-More features and support for more mixers are planned.
+Choose your mixer from the menu at the top left. Needs macOS 14 or later.
+
+### DJM-900 nexus setup
+
+1. Install Pioneer DJ's driver. Pioneer doesn't list this mixer for macOS 26.
+2. In Pioneer's settings utility, under Mixer Output, set three channels to their Timecode input (CD/LINE or DIGITAL) and the fourth to REC OUT. Pick the same fourth channel in the app. That channel has no meter.
+3. For trim, EQ and fader positions, turn on MIDI on the mixer and hold START/STOP for a second.
+
+When trying it for the first time, run `swift build -c release --product coretests && .build/release/coretests devices` to see what macOS receives.
 
 ## Features
 
-- Records the master mix over USB (channels 11/12)
+- Records the master mix over USB
 - Low, mid and high band history of the master, with the room left before the recording clips
 - Peak and loudness (LUFS) for channels 1–4, each compared with the loudest, even with the fader down
 - Light and dark modes
@@ -24,7 +34,7 @@ More features and support for more mixers are planned.
 
 ## About the channel meters
 
-The mixer sends channels 1–4 over USB straight from their input sockets, **before gain, EQ and fader**. They show how loud a track is at its source, not where your knobs are, so set the gain using the mixer's own lights. Sources played over USB from a computer, and channels A and B, don't appear.
+The Xone:96 sends channels 1–4 over USB straight from their input sockets, **before gain, EQ and fader**. They show how loud a track is at its source, not where your knobs are, so set the gain using the mixer's own lights. Sources played over USB from a computer, and channels A and B, don't appear.
 
 A channel's maximums reset after 10 seconds of silence, or with its Reset button.
 
@@ -33,7 +43,7 @@ A channel's maximums reset after 10 seconds of silence, or with its Reset button
 You need the Swift toolchain, which comes with Xcode or its Command Line Tools.
 
 1. Run `./build.sh`, which creates `build/Set Recorder.app`.
-2. Connect the Xone:96 by USB and set the USB 11/12 switch to **MST**.
+2. Connect your mixer by USB. On a Xone:96, set the USB 11/12 switch to **MST**.
 3. Open the app and allow audio input when macOS asks. It may ask again after a rebuild.
 
 ## Development

@@ -27,6 +27,8 @@ public final class Recorder {
     private var lastCallbacks: UInt64 = 0
     private var stalledChecks = 0
 
+    /// Used in messages.
+    public var mixerName = "Xone:96"
     public private(set) var input: AudioInput?
     /// The user pressed Record. Stays true through a disconnect, so recording resumes by itself.
     public private(set) var wantsRecording = false
@@ -79,7 +81,7 @@ public final class Recorder {
         finishedClipped = 0
         if input == nil { connect() }
         guard input != nil else {
-            connectionError = connectionError ?? "Xone:96 not found. Check the USB cable."
+            connectionError = connectionError ?? "\(mixerName) not found. Check the USB cable."
             return
         }
         wantsRecording = true
@@ -95,6 +97,7 @@ public final class Recorder {
     public func reconnect() {
         guard !wantsRecording else { return }
         disconnect()
+        connectionError = nil // it may have been about another mixer
         connect()
     }
 
