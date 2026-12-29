@@ -177,6 +177,13 @@ struct ContentView: View {
 struct MainView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var meters: MeterModel
+    /// What the current layout needs. The window follows it.
+    @State private var contentHeight: CGFloat = 860
+
+    /// Scrolls only if the layout is taller than the screen.
+    private var height: CGFloat {
+        min(contentHeight, (NSScreen.main?.visibleFrame.height ?? 900) - 32) // 32: title bar
+    }
 
     var body: some View {
         ScrollView {
@@ -202,9 +209,15 @@ struct MainView: View {
                 Footer(model: model)
             }
             .padding(18)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         }
-        .frame(width: 760)
-        .frame(minHeight: 480, idealHeight: 860, maxHeight: .infinity)
+        .frame(width: 760, height: height)
+        // Growing downwards can push the bottom behind the Dock, so move the window up.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
+            guard let w = note.object as? NSWindow, w.title == "Set Recorder",
+                  let visible = w.screen?.visibleFrame, w.frame.minY < visible.minY else { return }
+            w.setFrameOrigin(NSPoint(x: w.frame.minX, y: visible.minY))
+        }
     }
 }
 
