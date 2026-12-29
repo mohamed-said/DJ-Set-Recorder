@@ -84,16 +84,21 @@ public struct Tracklist {
     }
 
     /// One line of text for a track. Falls back to the player number if nothing is known.
-    public static func line(_ entry: Entry) -> String {
-        guard let info = entry.info, !info.title.isEmpty else { return "\(clock(entry.start))  Unknown track (player \(entry.player))" }
+    /// `stamp` writes the start time: a position in a recording unless told otherwise.
+    public static func line(_ entry: Entry, stamp: (Double) -> String = Tracklist.clock) -> String {
+        guard let info = entry.info, !info.title.isEmpty else { return "\(stamp(entry.start))  Unknown track (player \(entry.player))" }
         let name = info.artist.isEmpty ? info.title : "\(info.artist) - \(info.title)"
         let extra = [info.bpm.map { String(format: "%g BPM", $0) }, info.key.isEmpty ? nil : info.key]
             .compactMap { $0 }.joined(separator: ", ")
-        return "\(clock(entry.start))  \(name)" + (extra.isEmpty ? "" : "  [\(extra)]")
+        return "\(stamp(entry.start))  \(name)" + (extra.isEmpty ? "" : "  [\(extra)]")
     }
 
-    public func text(title: String, footer: String? = nil) -> String {
-        ([title, ""] + entries.map(Tracklist.line) + (footer.map { ["", $0] } ?? [])).joined(separator: "\n") + "\n"
+    public func lines(stamp: (Double) -> String = Tracklist.clock) -> [String] {
+        entries.map { Tracklist.line($0, stamp: stamp) }
+    }
+
+    public func text(title: String, footer: String? = nil, stamp: (Double) -> String = Tracklist.clock) -> String {
+        ([title, ""] + lines(stamp: stamp) + (footer.map { ["", $0] } ?? [])).joined(separator: "\n") + "\n"
     }
 
     /// Where the tracklist of a recording goes: beside it, without replacing anything already there.

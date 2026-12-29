@@ -27,8 +27,9 @@ When trying it for the first time, run `swift build -c release --product coretes
 - Low, mid and high band history of the master, with the room left before the recording clips
 - Peak and loudness (LUFS) for channels 1–4, each compared with the loudest, even with the fader down
 - Light and dark modes
+- Full screen mode for the booth (⌃⌘F, Esc to leave)
 - Loudest point of the whole mix (LUFS, when it happened, highest peak), also noted in the tracklist
-- Automatic tracklist from CDJs/XDJs on the network, saved beside the recording
+- Automatic tracklist from CDJs/XDJs on the network, kept whenever the app is open
 - Level meters, with warnings for clipping, silence, lost audio and low disk space
 - If the mixer disconnects, recording resumes in a new file when it's back
 - A recording stays playable even if the app is killed mid-set
@@ -42,7 +43,7 @@ A channel's maximums reset after 10 seconds of silence, or with its Reset button
 
 ## Automatic tracklist
 
-Connect the players' LINK network to your Mac with a cable. While you record, the app joins as a free player number (it needs one of the four), reads what is loaded and writes `<recording> tracklist.txt`. A track is listed once it has played for 60 seconds without stopping, because the players can't tell whether it's in the mix. It uses Pioneer's undocumented PRO DJ LINK protocol, so a firmware update could break it. Tried with XDJ-700s.
+Connect the players' LINK network to your Mac with a cable. While it is open, the app joins as a free player number (it needs one of the four) and reads what is loaded. It keeps a `<date> Session tracklist.txt` with times of day, and while you record also `<recording> tracklist.txt` with positions in the audio. A track is listed once it has played for 60 seconds without stopping, because the players can't tell whether it's in the mix. It uses Pioneer's undocumented PRO DJ LINK protocol, so a firmware update could break it. Tried with XDJ-700s.
 
 ## Getting started
 

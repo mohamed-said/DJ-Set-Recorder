@@ -179,6 +179,10 @@ struct MainView: View {
     @ObservedObject var meters: MeterModel
     /// What the current layout needs. The window follows it.
     @State private var contentHeight: CGFloat = 860
+    @State private var fullScreen = false
+    @State private var window: NSWindow?
+    /// Stops the display from sleeping while it is being used as a readout.
+    @State private var awake: NSObjectProtocol?
 
     /// Scrolls only if the layout is taller than the screen.
     private var height: CGFloat {
@@ -186,6 +190,60 @@ struct MainView: View {
     }
 
     var body: some View {
+        Group {
+            if fullScreen {
+                FullScreenView(model: model, meters: meters, exit: toggleFullScreen)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                windowed
+            }
+        }
+        // The same window either way, so the green button and the View menu work too.
+        .background(WindowReader { w in
+            window = w
+            allowFullScreen(w)
+            keepAboveDock(w)
+            fullScreen = w.styleMask.contains(.fullScreen)
+        })
+        // SwiftUI turns full screen off again whenever it sizes the window, which would
+        // also make it impossible to leave.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didUpdateNotification)) { note in
+            if let w = note.object as? NSWindow, w === window { allowFullScreen(w) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
+            guard note.object as? NSWindow === window else { return }
+            fullScreen = true
+            if awake == nil {
+                awake = ProcessInfo.processInfo.beginActivity(options: .idleDisplaySleepDisabled, reason: "Full screen meters")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
+            guard note.object as? NSWindow === window else { return }
+            fullScreen = false
+            if let a = awake { ProcessInfo.processInfo.endActivity(a); awake = nil }
+        }
+    }
+
+    private func allowFullScreen(_ w: NSWindow) {
+        guard !w.collectionBehavior.contains(.fullScreenPrimary) || w.collectionBehavior.contains(.fullScreenNone) else { return }
+        w.collectionBehavior.remove(.fullScreenNone)
+        w.collectionBehavior.insert(.fullScreenPrimary)
+    }
+
+    private func toggleFullScreen() {
+        guard let window else { return }
+        allowFullScreen(window)
+        window.toggleFullScreen(nil)
+    }
+
+    /// Growing downwards can push the bottom behind the Dock, so move the window up.
+    private func keepAboveDock(_ w: NSWindow) {
+        guard !fullScreen, !w.styleMask.contains(.fullScreen),
+              let visible = w.screen?.visibleFrame, w.frame.minY < visible.minY else { return }
+        w.setFrameOrigin(NSPoint(x: w.frame.minX, y: visible.minY))
+    }
+
+    private var windowed: some View {
         ScrollView {
             VStack(spacing: 14) {
                 StatusRow(model: model)
@@ -196,6 +254,10 @@ struct MainView: View {
                         MasterMeters(model: model)
                     }
                     RecordButton(model: model).frame(width: 150)
+                    Button(action: toggleFullScreen) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                        .keyboardShortcut("f", modifiers: [.control, .command])
+                        .help("Full screen (⌃⌘F)")
+                        .accessibilityLabel("Full screen")
                 }
                 Notices(model: model)
                 if model.profile.isExperimental { SetupPanel(model: model) }
@@ -213,11 +275,8 @@ struct MainView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         }
         .frame(width: 760, height: height)
-        // Growing downwards can push the bottom behind the Dock, so move the window up.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
-            guard let w = note.object as? NSWindow, w.title == "Set Recorder",
-                  let visible = w.screen?.visibleFrame, w.frame.minY < visible.minY else { return }
-            w.setFrameOrigin(NSPoint(x: w.frame.minX, y: visible.minY))
+            if let w = note.object as? NSWindow, w === window { keepAboveDock(w) }
         }
     }
 }

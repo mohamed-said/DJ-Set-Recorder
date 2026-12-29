@@ -777,6 +777,8 @@ func tracklist() throws {
     let info = TrackInfo(title: "Title", artist: "Artist", key: "Am", bpm: 145)
     check(Tracklist.line(.init(start: 3725, player: 1, track: a, info: info)) == "1:02:05  Artist - Title  [145 BPM, Am]", "a line reads well")
     check(Tracklist.line(.init(start: 5, player: 3, track: a)) == "00:05  Unknown track (player 3)", "and says so when nothing is known")
+    check(Tracklist.line(.init(start: 5, player: 3, track: a), stamp: { _ in "21:30" }) == "21:30  Unknown track (player 3)",
+          "lines can carry the time of day instead")
     check(DJLink.clean("a\nb\u{0}c\u{2028}d ") == "abcd", "names can't break the file apart")
 
     let wav = tmp.appendingPathComponent("x Set.wav")

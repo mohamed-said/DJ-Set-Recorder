@@ -150,12 +150,13 @@ struct SetupPanel: View {
 
 struct TracklistPanel: View {
     @ObservedObject var model: AppModel
+    var shown = 4
 
     var body: some View {
         Panel {
             HStack(alignment: .firstTextBaseline) {
                 Text("Tracklist").font(.headline)
-                Text("from CDJs on the network").font(.caption).foregroundStyle(.secondary)
+                Text(model.recording ? "this recording" : "since the app opened").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Toggle("Keep a tracklist", isOn: $model.tracklistEnabled)
                     .toggleStyle(.switch).controlSize(.small)
@@ -163,7 +164,7 @@ struct TracklistPanel: View {
             if model.tracklistEnabled {
                 Text(model.tracklistStatus).font(.callout).foregroundStyle(.secondary)
                 // The latest few; the file has them all.
-                ForEach(model.tracklistLines.suffix(4), id: \.self) {
+                ForEach(model.tracklistLines.suffix(shown), id: \.self) {
                     Text($0).font(.callout).monospacedDigit().lineLimit(1).truncationMode(.tail)
                 }
                 Text("A track is listed once it has played for \(Int(Tracklist.minimum)) seconds without stopping.")
