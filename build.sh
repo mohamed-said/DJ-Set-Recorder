@@ -10,6 +10,8 @@ trap 'rm -rf "$staging"' EXIT
 app="$staging/Set Recorder.app"
 mkdir -p "$app/Contents/MacOS"
 cp .build/release/SetRecorder "$app/Contents/MacOS/SetRecorder"
+mkdir -p "$app/Contents/Resources"
+cp icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -17,6 +19,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>CFBundleIdentifier</key><string>local.set-recorder</string>
 <key>CFBundleName</key><string>Set Recorder</string>
 <key>CFBundleExecutable</key><string>SetRecorder</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>CFBundleVersion</key><string>1</string>
