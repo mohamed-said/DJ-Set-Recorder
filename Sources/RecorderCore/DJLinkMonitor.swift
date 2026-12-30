@@ -30,6 +30,9 @@ public final class DJLinkMonitor {
     struct Interface {
         let address, mask, broadcast: UInt32 // host byte order
         let mac: [UInt8]
+        /// The system's number for it. Everything sent names it: Wi-Fi can own the route to
+        /// the addresses players give themselves (169.254.x.x), and would swallow the packets.
+        let index: UInt32
     }
 
     private let ports: Ports
@@ -59,7 +62,8 @@ public final class DJLinkMonitor {
     /// A monitor on this Mac only, for tests.
     public static func loopback(ports: Ports) -> DJLinkMonitor {
         DJLinkMonitor(ports: ports) {
-            [Interface(address: 0x7f00_0001, mask: 0xff00_0000, broadcast: 0x7f00_0001, mac: [2, 0, 0, 0, 0, 1])]
+            [Interface(address: 0x7f00_0001, mask: 0xff00_0000, broadcast: 0x7f00_0001, mac: [2, 0, 0, 0, 0, 1],
+                       index: if_nametoindex("lo0"))]
         }
     }
 
@@ -142,7 +146,8 @@ public final class DJLinkMonitor {
                 if number == nil { problem = .noFreeNumber }
                 if let n = number, status >= 0, -lastSent.timeIntervalSinceNow > 1.5 {
                     let ip = withUnsafeBytes(of: interface.address.bigEndian) { Array($0) }
-                    send(announce, DJLink.keepAlive(player: n, mac: interface.mac, ip: ip), to: interface.broadcast, port: ports.announce)
+                    send(announce, DJLink.keepAlive(player: n, mac: interface.mac, ip: ip), to: interface.broadcast,
+                         port: ports.announce, through: interface.index)
                     lastSent = Date()
                 }
             }
@@ -164,18 +169,18 @@ public final class DJLinkMonitor {
                 }
                 // Look up every loaded track once, so it's ready before it's needed.
                 if let n = number, state.tracks[track] == nil, !pending.contains(track), pending.count < 8,
-                   let source = players[track.sourcePlayer]?.address {
+                   let source = players[track.sourcePlayer]?.address, let interface = local(source) {
                     pending.insert(track)
-                    lookups.async { [weak self] in self?.lookUp(track, at: source, asking: n) }
+                    lookups.async { [weak self] in self?.lookUp(track, at: source, through: interface.index, asking: n) }
                 }
             }
             lock.unlock()
         }
     }
 
-    private func lookUp(_ track: TrackID, at address: UInt32, asking: UInt8) {
+    private func lookUp(_ track: TrackID, at address: UInt32, through interface: UInt32, asking: UInt8) {
         lock.lock(); let alive = running; lock.unlock()
-        let info = alive ? try? fetch(track, at: address, asking: asking) : nil
+        let info = alive ? try? fetch(track, at: address, through: interface, asking: asking) : nil
         if info == nil && alive { usleep(3_000_000) } // don't hammer a player that won't answer
         lock.lock(); defer { lock.unlock() }
         pending.remove(track)
@@ -184,9 +189,9 @@ public final class DJLinkMonitor {
         }
     }
 
-    private func fetch(_ track: TrackID, at address: UInt32, asking: UInt8) throws -> TrackInfo {
+    private func fetch(_ track: TrackID, at address: UInt32, through interface: UInt32, asking: UInt8) throws -> TrackInfo {
         let deadline = Date().addingTimeInterval(5) // for the whole exchange, so quitting is never held up
-        let query = try connectTCP(address, ports.database)
+        let query = try connectTCP(address, ports.database, through: interface)
         var port: UInt16 = 0
         do {
             defer { close(query) }
@@ -194,7 +199,7 @@ public final class DJLinkMonitor {
             let answer = try receiveExactly(query, 2, by: deadline)
             port = UInt16(answer[0]) << 8 | UInt16(answer[1])
         }
-        let s = try connectTCP(address, port)
+        let s = try connectTCP(address, port, through: interface)
         defer { close(s) }
         return try DBServer.metadata(for: track, asking: asking, send: { try sendAll(s, $0) }, receive: { try receiveExactly(s, $0, by: deadline) })
     }
@@ -237,17 +242,34 @@ public final class DJLinkMonitor {
         return n > 0 ? (Array(buffer[0..<n]), UInt32(bigEndian: from.sin_addr.s_addr)) : nil
     }
 
-    private func send(_ fd: Int32, _ data: [UInt8], to address: UInt32, port: UInt16) {
+    /// Names the interface per packet. Tying the socket to it would stop it hearing the others.
+    private func send(_ fd: Int32, _ data: [UInt8], to address: UInt32, port: UInt16, through interface: UInt32) {
         guard fd >= 0 else { return }
-        var a = socketAddress(address, port)
-        _ = withUnsafePointer(to: &a) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                sendto(fd, data, data.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        var a = socketAddress(address, port), data = data
+        // One control message: a header, then the interface. Both are multiples of 4 bytes long.
+        let header = MemoryLayout<cmsghdr>.size, length = header + MemoryLayout<in_pktinfo>.size
+        var control = [UInt32](repeating: 0, count: length / 4)
+        control.withUnsafeMutableBytes { c in
+            c.storeBytes(of: cmsghdr(cmsg_len: socklen_t(length), cmsg_level: IPPROTO_IP, cmsg_type: IP_PKTINFO), as: cmsghdr.self)
+            c.storeBytes(of: in_pktinfo(ipi_ifindex: interface, ipi_spec_dst: in_addr(), ipi_addr: in_addr()),
+                         toByteOffset: header, as: in_pktinfo.self)
+        }
+        withUnsafeMutablePointer(to: &a) { a in
+            data.withUnsafeMutableBytes { d in
+                control.withUnsafeMutableBytes { c in
+                    var part = iovec(iov_base: d.baseAddress, iov_len: d.count)
+                    withUnsafeMutablePointer(to: &part) { part in
+                        var message = msghdr(msg_name: a, msg_namelen: socklen_t(MemoryLayout<sockaddr_in>.size),
+                                             msg_iov: part, msg_iovlen: 1, msg_control: c.baseAddress,
+                                             msg_controllen: socklen_t(length), msg_flags: 0)
+                        _ = sendmsg(fd, &message, 0)
+                    }
+                }
             }
         }
     }
 
-    private func connectTCP(_ address: UInt32, _ port: UInt16) throws -> Int32 {
+    private func connectTCP(_ address: UInt32, _ port: UInt16, through interface: UInt32) throws -> Int32 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw DBServer.ProtocolError() }
         var timeout = timeval(tv_sec: 2, tv_usec: 0), on: Int32 = 1
@@ -256,6 +278,10 @@ public final class DJLinkMonitor {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &timeout.tv_sec, socklen_t(MemoryLayout<Int32>.size))
+        var index = interface
+        guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+            close(fd); throw DBServer.ProtocolError()
+        }
         var a = socketAddress(address, port)
         let ok = withUnsafePointer(to: &a) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
@@ -308,7 +334,8 @@ public final class DJLinkMonitor {
             }
         }
         return found.compactMap { f in
-            macs[f.name].map { Interface(address: f.address, mask: f.mask, broadcast: f.address | ~f.mask, mac: $0) }
+            macs[f.name].map { Interface(address: f.address, mask: f.mask, broadcast: f.address | ~f.mask, mac: $0,
+                                                index: if_nametoindex(f.name)) }
         }
     }
 }
