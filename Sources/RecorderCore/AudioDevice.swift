@@ -38,8 +38,7 @@ public struct AudioDevice: Equatable {
     public static func find(_ profile: MixerProfile) -> AudioDevice? {
         all().filter {
             profile.matches(deviceName: $0.name) && !$0.isCombined && $0.inputChannels >= profile.inputsNeeded
-                // A vendor driver, as Pioneer's is, may not report itself as plain USB.
-                && (profile.model != .xone96 || $0.isUSB)
+                && (!profile.needsPlainUSB || $0.isUSB)
         }.sorted { $0.name < $1.name }.first
     }
 
@@ -118,7 +117,7 @@ public final class LiveInput: AudioInput {
     }
 
     /// `left`/`right` are recorded; `layout` says what the meters listen to.
-    public init(device: AudioDevice, left: UInt32, right: UInt32, layout: MixerProfile = .xone96) throws {
+    public init(device: AudioDevice, left: UInt32, right: UInt32, layout: MixerProfile) throws {
         self.layout = layout
         self.device = device
         let rate = device.sampleRate

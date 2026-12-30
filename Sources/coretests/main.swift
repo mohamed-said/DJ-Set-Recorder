@@ -296,7 +296,7 @@ func blackhole() throws {
     }
     AudioDeviceStart(d.id, play)
     defer { AudioDeviceStop(d.id, play); AudioDeviceDestroyIOProcID(d.id, play!) }
-    let input = try LiveInput(device: d, left: 0, right: 1)
+    let input = try LiveInput(device: d, left: 0, right: 1, layout: .xone96)
     defer { input.close() }
     sleep(1)
     let url = tmp.appendingPathComponent("bh.wav")
@@ -313,7 +313,7 @@ func blackhole() throws {
 func xone() throws {
     guard let d = AudioDevice.xone96() else { print("  skip  Xone:96 not connected"); return }
     print("  info  \(d.name): \(d.sampleRate) Hz, \(d.bitDepth)-bit now, \(d.bestBitDepth)-bit available, in use: \(d.isInUse)")
-    let input = try LiveInput(device: d, left: 10, right: 11)
+    let input = try LiveInput(device: d, profile: .xone96)
     defer { input.close() }
     sleep(1); _ = input.session.takePeaks()
     let url = tmp.appendingPathComponent("xone.wav")
@@ -594,7 +594,7 @@ func settle(_ bank: MeterBank) {
 func meterbank() throws {
     weak var gone: MeterBank?
     autoreleasepool {
-        let bank = MeterBank(sampleRate: 44100)
+        let bank = MeterBank(sampleRate: 44100, layout: .xone96)
         gone = bank
         //            CH1  CH2   CH3  CH4   9/10  master
         push12(bank, levels: [0.5, 0.25, 0, 0.125, 0.9, 0.8], blocks: 400)
@@ -670,6 +670,27 @@ func profiles() throws {
           "each profile picks only its own mixer, not the nexus 2")
     check(MixerProfile.Model.djm900nxs.menuName == "DJM-900 nexus (exp)" && MixerProfile.Model.xone96.menuName == "Xone:96",
           "only the untried mixer is marked experimental")
+    check(x.masterName == "Master" && d.masterName == "REC OUT" && x.needsPlainUSB && !d.needsPlainUSB
+          && x.recordChannel == nil && d.recordChannel == 3 && x.setupHint == nil && x.controlsHint == nil,
+          "each mixer has its own wording and setup")
+    check(MixerProfile.djm900nxs(recordChannel: 1).setupHint?.contains("set CH1, CH3, CH4 to their Timecode input") == true
+          && MixerProfile.djm900nxs(recordChannel: 1).setupHint?.contains("CH2 to REC OUT") == true,
+          "setup instructions follow the chosen feed")
+    // Holds for every mixer, including ones added later.
+    for model in MixerProfile.Model.allCases {
+        for choice in 0..<4 {
+            let p = MixerProfile.of(model, recordChannel: choice)
+            let pairs = p.channels.compactMap { $0 } + [p.master]
+            let inputs = pairs.flatMap { [$0.left, $0.right] }
+            check(p.model == model && p.channels.count == 4 && Set(inputs).count == inputs.count
+                  && inputs.allSatisfy { Int($0) < p.inputsNeeded }
+                  && (p.recordChannel.map { $0 == choice && p.channels[$0] == nil } ?? true)
+                  && p.reportsControls == (p.controlsHint != nil),
+                  "\(model.name), choice \(choice + 1): the profile is its own and consistent")
+        }
+        check(MixerProfile.Model.allCases.filter { MixerProfile.of($0).matches(deviceName: model.name) } == [model],
+              "\(model.name) is recognised as itself only")
+    }
 
     // Four feeds with REC OUT on CH2's: levels must land on the right channels.
     let bank = MeterBank(sampleRate: 44100, layout: .djm900nxs(recordChannel: 1))
@@ -691,13 +712,15 @@ func profiles() throws {
 }
 
 func midi() throws {
+    check(ChannelControls.numbers(for: .xone96) == nil, "the Xone:96 isn't expected to report its controls")
+    guard let numbers = ChannelControls.numbers(for: .djm900nxs) else { check(false, "the DJM's controls are known"); return }
     var c = [ChannelControls](repeating: .init(), count: 4)
-    ChannelControls.apply(status: 0xB0, controller: 0x01, value: 64, to: &c)
-    ChannelControls.apply(status: 0xB5, controller: 0x14, value: 127, to: &c) // another MIDI channel
-    ChannelControls.apply(status: 0xB0, controller: 0x5C, value: 10, to: &c)
-    ChannelControls.apply(status: 0x90, controller: 0x06, value: 99, to: &c)  // a note, not a control
-    ChannelControls.apply(status: 0xB0, controller: 0x18, value: 99, to: &c)  // master level
-    ChannelControls.apply(status: 0xB0, controller: 0x06, value: 200, to: &c) // not a MIDI value
+    ChannelControls.apply(status: 0xB0, controller: 0x01, value: 64, numbers: numbers, to: &c)
+    ChannelControls.apply(status: 0xB5, controller: 0x14, value: 127, numbers: numbers, to: &c) // another MIDI channel
+    ChannelControls.apply(status: 0xB0, controller: 0x5C, value: 10, numbers: numbers, to: &c)
+    ChannelControls.apply(status: 0x90, controller: 0x06, value: 99, numbers: numbers, to: &c)  // a note, not a control
+    ChannelControls.apply(status: 0xB0, controller: 0x18, value: 99, numbers: numbers, to: &c)  // master level
+    ChannelControls.apply(status: 0xB0, controller: 0x06, value: 200, numbers: numbers, to: &c) // not a MIDI value
     var want = [ChannelControls](repeating: .init(), count: 4)
     want[0].trim = 64; want[3].fader = 127; want[3].mid = 10
     check(c == want, "trim, EQ and fader messages land on the right channel, the rest are ignored")
@@ -711,7 +734,7 @@ func midi() throws {
     }
     defer { MIDIClientDispose(client) }
     usleep(300_000)
-    guard let monitor = MIDIMonitor(sourceNamed: { $0.contains(name) }) else { check(false, "MIDI monitor starts"); return }
+    guard let monitor = MIDIMonitor(numbers: numbers, sourceNamed: { $0.contains(name) }) else { check(false, "MIDI monitor starts"); return }
     usleep(300_000)
     var list = MIDIEventList()
     let first = MIDIEventListInit(&list, ._1_0)
@@ -741,7 +764,7 @@ func devices() throws {
         guard let d = AudioDevice.find(.of(model)) else { print("  \(model.name): not found"); continue }
         print("  \(model.name): found. Play something on one player at a time and note which feed moves.")
         for first in stride(from: 0, to: d.inputChannels - 1, by: 2) {
-            let input = try LiveInput(device: d, left: UInt32(first), right: UInt32(first + 1))
+            let input = try LiveInput(device: d, left: UInt32(first), right: UInt32(first + 1), layout: .of(model))
             usleep(100_000); _ = input.session.takePeaks()
             sleep(2)
             let p = input.session.takePeaks()

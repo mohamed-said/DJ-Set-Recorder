@@ -51,12 +51,13 @@ In `RecorderCore`:
 
 ## Adding a mixer
 
-`MixerProfile` is written for two mixers. Several properties are `== .xone96 ? a : b` or `== .djm900nxs`, so a third would silently take another mixer's values. Turn those into `switch`es first.
+Everything that differs between mixers is in `MixerProfile.swift`, plus the MIDI controller numbers in `MixerMIDI.swift`. Each is a `switch` without a `default`, so after adding a case to `MixerProfile.Model` the compiler lists every question to answer. Keep it that way: no `default`, and no `model == .xone96` anywhere else. Ask the profile instead.
 
-1. Add the case, its USB layout, `matches(deviceName:)`, and whether it is experimental.
-2. Add its silence hint in `AppModel.swift`, and check what the UI shows for its capabilities.
-3. If it reports controls over MIDI, extend `MixerMIDI`.
-4. Extend the `profiles` tests and the table in `README.md`.
+1. Add the case and its USB layout, and answer what the compiler asks for.
+2. Add its name to `matches(deviceName:)`, without catching a similar model.
+3. Extend the `profiles` tests and the table in `README.md`. Some checks there already run for every mixer.
+
+The app has exactly four channel meters. A mixer with fewer uses nil for the missing ones; more than four needs changes in `MeterBank` and the UI.
 
 A mixer stays experimental until it has been tried on the real hardware.
 

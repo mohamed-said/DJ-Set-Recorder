@@ -173,23 +173,27 @@ struct ClipPanel: View {
     }
 }
 
-/// How to set up a mixer that needs it, shown for experimental ones.
+/// How to set up a mixer that needs it, and a warning for experimental ones.
 struct SetupPanel: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        let free = model.recordChannel
-        let others = (1...4).filter { $0 != free + 1 }.map { "CH\($0)" }.joined(separator: ", ")
+        let profile = model.profile
         Panel {
-            Text("Experimental: not yet tried on a real \(model.profile.name)")
-                .type(.headline).foregroundStyle(Palette.warn)
-            Text("In Pioneer's settings utility, under Mixer Output, set \(others) to their Timecode input (CD/LINE or DIGITAL, matching how each player is connected) and CH\(free + 1) to REC OUT.")
-                .type(.callout).fixedSize(horizontal: false, vertical: true)
-            Picker("Feed used for recording", selection: Binding(get: { free }, set: model.selectRecordChannel)) {
-                ForEach(0..<4) { Text("CH \($0 + 1)").tag($0) }
+            if profile.isExperimental {
+                Text("Experimental: not yet tried on a real \(profile.name)")
+                    .type(.headline).foregroundStyle(Palette.warn)
             }
-            .pickerStyle(.segmented)
-            .disabled(model.recording)
+            if let hint = profile.setupHint {
+                Text(hint).type(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            if let free = profile.recordChannel {
+                Picker("Feed used for recording", selection: Binding(get: { free }, set: model.selectRecordChannel)) {
+                    ForEach(0..<4) { Text("CH \($0 + 1)").tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.recording)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -240,7 +244,7 @@ struct ChannelPanel: View {
         Panel {
             HStack(alignment: .firstTextBaseline) {
                 Text("Input channels").type(.headline)
-                Text("before gain, EQ and fader").type(.caption).foregroundStyle(.secondary)
+                Text(profile.channelSource).type(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Reset maximums", action: resetAll).scaledButton()
             }
@@ -251,8 +255,8 @@ struct ChannelPanel: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: !fills) // equal columns, as tall as needed
-            if profile.reportsControls && controls.allSatisfy({ $0 == ChannelControls() }) {
-                Text("To see trim, EQ and fader positions, turn on MIDI on the mixer, then hold its START/STOP button for a second.")
+            if let hint = profile.controlsHint, controls.allSatisfy({ $0 == ChannelControls() }) {
+                Text(hint)
                     .type(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -293,12 +297,12 @@ struct ChannelPanel: View {
         .background(Palette.well, in: RoundedRectangle(cornerRadius: 10 * scale))
     }
 
-    /// The channel whose feed carries the recording.
+    /// A channel whose feed carries the recording, or that the mixer doesn't send.
     private func unmetered(_ i: Int) -> some View {
         VStack(spacing: 8 * scale) {
             Text("CH \(i + 1)").type(.headline)
             Spacer()
-            Text("Used for recording").type(.callout, .medium)
+            Text(i == profile.recordChannel ? "Used for recording" : "Not sent by the mixer").type(.callout, .medium)
             Text("Not metered").type(.caption)
             Spacer()
         }

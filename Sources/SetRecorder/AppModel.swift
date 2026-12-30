@@ -99,7 +99,7 @@ import RecorderCore
     }
 
     var recordChannel: Int {
-        profile.channels.firstIndex(of: nil) ?? UserDefaults.standard.object(forKey: "recordChannel") as? Int ?? 3
+        profile.recordChannel ?? UserDefaults.standard.object(forKey: "recordChannel") as? Int ?? 3
     }
 
     func select(_ model: MixerProfile.Model) {
@@ -126,9 +126,9 @@ import RecorderCore
         midi?.close()
         midi = nil
         meterModel.controls = .init(repeating: .init(), count: 4)
-        guard profile.reportsControls else { return }
+        guard let numbers = ChannelControls.numbers(for: profile.model) else { return }
         let profile = profile
-        midi = MIDIMonitor { profile.matches(deviceName: $0) }
+        midi = MIDIMonitor(numbers: numbers) { profile.matches(deviceName: $0) }
     }
     private var timer: Timer?
     private var ticks = 0
@@ -375,7 +375,7 @@ import RecorderCore
             }
             if recording {
                 if Date().timeIntervalSince(lastSignal) > 15 {
-                    w.append(silenceHint)
+                    w.append(profile.silenceHint)
                 }
                 // Normally the clip list says when and on what; this covers meters that didn't start.
                 if recorder.clippedSamples > 0, i.meters == nil { w.append("The recording has clipped.") }
@@ -390,13 +390,6 @@ import RecorderCore
         } else if !recording, let a = activity {
             ProcessInfo.processInfo.endActivity(a)
             activity = nil
-        }
-    }
-
-    private var silenceHint: String {
-        switch profile.model {
-        case .xone96: "No sound on USB 11/12. Check that the mixer's USB 11/12 switch is set to MST."
-        case .djm900nxs: "No sound on \(profile.master.label). In Pioneer's settings utility, set that feed to REC OUT."
         }
     }
 

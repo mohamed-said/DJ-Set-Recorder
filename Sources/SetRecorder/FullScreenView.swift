@@ -93,7 +93,7 @@ private struct FullScreenContent: View {
             }
             .fixedSize()
             VStack(alignment: .leading, spacing: 10 * scale) {
-                Text("\(model.profile.model.menuName) · \(model.profile.model == .xone96 ? "Master" : "REC OUT") (\(model.profile.master.label))")
+                Text("\(model.profile.model.menuName) · \(model.profile.masterName) (\(model.profile.master.label))")
                     .type(.title3).foregroundStyle(.secondary)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 MasterMeters(model: model).environment(\.uiScale, 2 * scale) // twice as thick

@@ -252,7 +252,7 @@ struct MainView: View {
                 HStack(spacing: 18) {
                     Text(model.clock).font(.system(size: 46, weight: .medium, design: .rounded)).monospacedDigit()
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("\(model.profile.model == .xone96 ? "Master" : "REC OUT") (\(model.profile.master.label))").font(.caption).foregroundStyle(.secondary)
+                        Text("\(model.profile.masterName) (\(model.profile.master.label))").font(.caption).foregroundStyle(.secondary)
                         MasterMeters(model: model)
                     }
                     RecordButton(model: model).frame(width: 150)
@@ -262,7 +262,7 @@ struct MainView: View {
                         .accessibilityLabel("Full screen")
                 }
                 Notices(model: model)
-                if model.profile.isExperimental { SetupPanel(model: model) }
+                if model.profile.isExperimental || model.profile.setupHint != nil { SetupPanel(model: model) }
                 BandPanel(snapshot: meters.snapshot, mixPeak: meters.mixPeak, everPeak: meters.everPeak, reset: model.resetMixPeak)
                 ChannelPanel(profile: model.profile, snapshot: meters.snapshot, controls: meters.controls,
                              reset: model.resetMeter, resetAll: model.resetMeters)

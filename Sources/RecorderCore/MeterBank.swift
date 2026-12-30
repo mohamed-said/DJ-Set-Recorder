@@ -45,7 +45,7 @@ public final class MeterBank {
     private let scratch: UnsafeMutablePointer<Float>
     private let finished = DispatchSemaphore(value: 0)
 
-    public init(sampleRate: Double, layout: MixerProfile = .xone96, capacityFrames: UInt32 = 1 << 18) {
+    public init(sampleRate: Double, layout: MixerProfile, capacityFrames: UInt32 = 1 << 18) {
         let wanted = (layout.channels + [layout.master]).enumerated().compactMap { i, pair in pair.map { (i, $0) } }
         targets = wanted.map { $0.0 }
         captures = wanted.map { rt_create(capacityFrames, $0.1.left, $0.1.right)! }
