@@ -1136,7 +1136,17 @@ func djlink() throws {
     var s = monitor.snapshot()
     check(s.players == [1] && s.joinedAs == nil && s.playing.isEmpty, "until recording it only listens")
     monitor.setJoined(true)
+    // A player that is there but says nothing, as when our packets don't reach it.
+    func announceOnly(_ seconds: Double, until done: () -> Bool = { false }) {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end && !done() { post(alive, ports.announce); usleep(100_000) }
+    }
+    announceOnly(5)
+    check(monitor.snapshot().joinedAs == 4 && monitor.snapshot().problem == nil, "a silent player gets time to answer")
+    announceOnly(10) { monitor.snapshot().problem != nil }
+    check(monitor.snapshot().problem == .noAnswer, "then it says no track information is arriving")
     pump(8) { !monitor.snapshot().tracks.isEmpty }
+    check(monitor.snapshot().problem == nil, "and stops saying so once the player answers")
     s = monitor.snapshot()
     let track = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 10)
     check(s.joinedAs == 4 && s.playing == [1: track] && s.beats == [1: 9], "joins as player 4 and sees what's playing, and the beat")

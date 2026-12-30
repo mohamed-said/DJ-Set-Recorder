@@ -271,6 +271,7 @@ import RecorderCore
             switch seen.problem {
             case .portsInUse: "Another app (rekordbox?) is using the player network."
             case .noFreeNumber: "All four player numbers are taken, so track names can't be read."
+            case .noAnswer: "Found \(players), but no track information is arriving, so nothing can be listed. Try quitting and reopening the app."
             case nil where count == 0: "No players found. Check the cable, and Local Network access in System Settings."
             case nil: "Listening to \(players)."
             }

@@ -13,6 +13,8 @@ public final class DJLinkMonitor {
     public enum Problem: Equatable {
         case portsInUse
         case noFreeNumber
+        /// Players are there, but none has said what it's doing since we joined.
+        case noAnswer
     }
 
     public struct Snapshot: Equatable {
@@ -34,6 +36,9 @@ public final class DJLinkMonitor {
         /// the addresses players give themselves (169.254.x.x), and would swallow the packets.
         let index: UInt32
     }
+
+    /// Players report several times a second once they've noticed us.
+    static let patience = 10.0
 
     private let ports: Ports
     private let interfaces: () -> [Interface]
@@ -100,6 +105,7 @@ public final class DJLinkMonitor {
         var players: [UInt8: (address: UInt32, heard: Date)] = [:]
         var statuses: [UInt8: (status: DJLink.Status, heard: Date)] = [:]
         var number: UInt8?
+        var unanswered: Date? // since when we've been joined without hearing a status
         var lastSent = Date.distantPast, lastFailure = Date.distantPast
         var known: [Interface] = [], lastLooked = Date.distantPast
         /// The interface whose network `address` is on. Anything from elsewhere is ignored.
@@ -151,6 +157,9 @@ public final class DJLinkMonitor {
                     lastSent = Date()
                 }
             }
+            if number == nil || players.isEmpty || !statuses.isEmpty { unanswered = nil }
+            else if unanswered == nil { unanswered = Date() }
+            if let since = unanswered, problem == nil, -since.timeIntervalSinceNow > DJLinkMonitor.patience { problem = .noAnswer }
 
             lock.lock()
             state.players = players.keys.map(Int.init).sorted()
