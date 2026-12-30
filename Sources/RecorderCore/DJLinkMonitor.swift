@@ -15,6 +15,8 @@ public final class DJLinkMonitor {
         case noFreeNumber
         /// Players are there, but none has said what it's doing since we joined.
         case noAnswer
+        /// They say what's loaded, but every request for its name fails.
+        case noNames
     }
 
     public struct Snapshot: Equatable {
@@ -48,6 +50,7 @@ public final class DJLinkMonitor {
     private var wantsJoin = false
     private var state = Snapshot()
     private var pending: Set<TrackID> = []
+    private var failedLookups = 0 // in a row
 
     private let finished = DispatchSemaphore(value: 0)
     private let lookups = DispatchQueue(label: "djlink.lookups", qos: .utility)
@@ -170,6 +173,9 @@ public final class DJLinkMonitor {
             // Forget what's no longer loaded, so a swapped USB stick is read afresh.
             let loaded = Set(statuses.values.compactMap(\.status.track))
             state.tracks = state.tracks.filter { loaded.contains($0.key) }
+            if loaded.allSatisfy({ state.tracks[$0] != nil }) { failedLookups = 0 }
+            // One failure is common while a track is loading.
+            if problem == nil, failedLookups >= 3 { state.problem = .noNames }
             for (player, s) in statuses {
                 guard let track = s.status.track else { continue }
                 if s.status.playing {
@@ -195,7 +201,8 @@ public final class DJLinkMonitor {
         pending.remove(track)
         if let info {
             state.tracks[track] = info
-        }
+            failedLookups = 0
+        } else if alive { failedLookups += 1 }
     }
 
     private func fetch(_ track: TrackID, at address: UInt32, through interface: UInt32, asking: UInt8) throws -> TrackInfo {

@@ -1078,11 +1078,14 @@ func djlink() throws {
         return out + [0x14] + withUnsafeBytes(of: UInt32(data.count).bigEndian) { Array($0) } + data
     }
 
+    let refusing = DispatchSemaphore(value: 1) // held while the database refuses everyone
     let query = sock(SOCK_STREAM, ports.database), db = sock(SOCK_STREAM, dbPort)
     Thread.detachNewThread {
         while true {
             let c = accept(query, nil, nil)
             if c < 0 { return }
+            guard refusing.wait(timeout: .now()) == .success else { close(c); continue }
+            refusing.signal()
             _ = try? take(c, 19); give(c, [UInt8(dbPort >> 8), UInt8(dbPort & 255)]); close(c)
         }
     }
@@ -1152,6 +1155,16 @@ func djlink() throws {
     check(s.joinedAs == 4 && s.playing == [1: track] && s.beats == [1: 9], "joins as player 4 and sees what's playing, and the beat")
     check(s.tracks[track] == TrackInfo(title: "TîtleTwo", artist: "Artist", key: "Am", bpm: 145.5, beats: (0..<1500).map { UInt32($0) * 400 }),
           "fetches title, artist, key, tempo and the beat grid")
+
+    // Another track, from a source that refuses every request, as when macOS blocks them.
+    let good = status
+    status[0x2f] = 11; refusing.wait()
+    pump(20) { monitor.snapshot().problem != nil }
+    check(monitor.snapshot().problem == .noNames, "names that never arrive are reported")
+    refusing.signal()
+    pump(8) { monitor.snapshot().problem == nil }
+    check(monitor.snapshot().problem == nil && monitor.snapshot().tracks.count == 1, "until they do")
+    status = good
 
     // Junk on the network must be ignored, not crash anything.
     var random = SystemRandomNumberGenerator()
