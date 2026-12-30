@@ -54,7 +54,7 @@ You need the Swift toolchain, which comes with Xcode or its Command Line Tools.
 2. Connect your mixer by USB. On a Xone:96, set the USB 11/12 switch to **MST**.
 3. Open the app and allow audio input when macOS asks. It may ask again after a rebuild.
 
-To build and install into Applications in one step, run `./install.sh`. With `--watch` it does so after every change. It never restarts the app while it is recording.
+To build and install into Applications in one step, run `./install.sh`. With `--watch` it does so after every change. While the app is recording it leaves it alone.
 
 ## Development
 

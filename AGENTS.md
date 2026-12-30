@@ -11,8 +11,8 @@ The quality bar: clean and safe, no bugs, no memory leaks, no security holes. A 
 | `./test.sh` | Builds and runs every test group. No sound is played. |
 | `swift build -c release --product coretests && .build/release/coretests <group>` | One group |
 | `./build.sh` | Builds and signs `build/Set Recorder.app` |
-| `./install.sh --no-restart` | Builds and replaces the app in `/Applications`, leaving a running one alone |
-| `./install.sh` | The same, and restarts the app unless it is recording |
+| `./install.sh --no-restart` | Builds and replaces the app in `/Applications`, unless it is open |
+| `./install.sh` | The same, but restarts an open app. Does nothing while it is recording. |
 | `swift icon/make-icon.swift [preview.png]` | Redraws the app icon |
 
 There is no XCTest. Tests are functions in `Sources/coretests/main.swift`, registered in the `groups` dictionary. A new group also goes in the `groups` list in `test.sh`, or it never runs. A group is killed after 60 seconds.
@@ -42,6 +42,8 @@ In `RecorderCore`:
 **Recording comes first.** Meters have their own buffers and callbacks so they can't affect it, and recording works if they fail to start. Keep any new feature just as separate.
 
 **Threads.** `AppModel` and `MeterModel` run on the main actor, and `Recorder` is used from one thread. Capture, metering and networking have their own threads and share state under an `NSLock`. A manual thread that creates Foundation objects needs an `autoreleasepool` in its loop (`DJLinkMonitor`'s has none, so keep autoreleased objects out of it or add one). `OBJC_DEBUG_MISSING_POOLS=YES` reports objects made without a pool. Stop the audio device before shutting down what it feeds.
+
+**Never replace the installed app while it runs.** macOS then takes away its local network access: track lookups fail, and quitting takes minutes while macOS re-checks the microphone permission. `install.sh` takes care of this. While the app is open, compile with `swift build` rather than `build.sh`. The app stays in the menu bar when its window is closed, so check with `pgrep -x SetRecorder` that it has really quit.
 
 **Network input is untrusted.** Check every length and offset from a player, keep the size limits and timeouts, and ignore senders outside the local network. The app reads from players and never sends playback commands.
 
