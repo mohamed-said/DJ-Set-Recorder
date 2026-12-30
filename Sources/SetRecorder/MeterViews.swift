@@ -33,15 +33,20 @@ private func height(_ linear: Float) -> CGFloat {
 }
 
 struct Panel<Content: View>: View {
+    @Environment(\.uiScale) private var scale
+    @Environment(\.fills) private var fills
     @ViewBuilder var content: Content
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content }
-            .padding(14)
-            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 12))
+        VStack(alignment: .leading, spacing: 10 * scale) { content }
+            .padding(14 * scale)
+            .frame(maxHeight: fills ? .infinity : nil, alignment: .top)
+            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 12 * scale))
     }
 }
 
 struct BandPanel: View {
+    @Environment(\.uiScale) private var scale
+    @Environment(\.fills) private var fills
     let snapshot: MeterBank.Snapshot
     let mixPeak: MixPeak
     let everPeak: MixPeak
@@ -50,8 +55,8 @@ struct BandPanel: View {
     var body: some View {
         Panel {
             HStack(alignment: .firstTextBaseline) {
-                Text("Master by band").font(.headline)
-                Text("last 30 s").font(.caption).foregroundStyle(.secondary)
+                Text("Master by band").type(.headline)
+                Text("last 30 s").type(.caption).foregroundStyle(.secondary)
                 Spacer()
                 headroom
             }
@@ -64,37 +69,37 @@ struct BandPanel: View {
     }
 
     private var loudest: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("Loudest in the mix").font(.callout).foregroundStyle(.secondary)
+        HStack(alignment: .firstTextBaseline, spacing: 8 * scale) {
+            Text("Loudest in the mix").type(.callout).foregroundStyle(.secondary)
             Text(mixPeak.loudness.map { "\(signed($0)) LUFS" } ?? "—")
-                .font(.title2.weight(.semibold)).monospacedDigit()
+                .type(.title2, .semibold).monospacedDigit()
             if let at = mixPeak.loudnessAt {
-                Text("at \(Tracklist.clock(at))").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                Text("at \(Tracklist.clock(at))").type(.callout).monospacedDigit().foregroundStyle(.secondary)
             }
             Spacer()
             if let p = mixPeak.peak {
                 Text(p >= Level.clip ? "Highest peak: clipped" : "Highest peak \(signed(Double(Level.db(p)))) dB")
-                    .font(.callout).monospacedDigit()
+                    .type(.callout).monospacedDigit()
                     .foregroundStyle(p >= Level.clip ? Palette.bad : Color.secondary)
             }
-            Button("Reset", action: reset).controlSize(.small)
+            Button("Reset", action: reset).scaledButton(small: true)
         }
         .help("The loudest 3 seconds of the master over the whole recording. It resets when you start recording.")
     }
 
     private var everLoudest: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("Loudest since the app opened").font(.callout).foregroundStyle(.secondary)
+        HStack(alignment: .firstTextBaseline, spacing: 8 * scale) {
+            Text("Loudest since the app opened").type(.callout).foregroundStyle(.secondary)
             Text(everPeak.loudness.map { "\(signed($0)) LUFS" } ?? "—")
-                .font(.title3.weight(.semibold)).monospacedDigit()
+                .type(.title3, .semibold).monospacedDigit()
             if let at = everPeak.loudnessAt {
                 Text("at \(Date(timeIntervalSinceReferenceDate: at).formatted(date: .omitted, time: .shortened))")
-                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    .type(.callout).monospacedDigit().foregroundStyle(.secondary)
             }
             Spacer()
             if let p = everPeak.peak {
                 Text(p >= Level.clip ? "Highest peak: clipped" : "Highest peak \(signed(Double(Level.db(p)))) dB")
-                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    .type(.callout).monospacedDigit().foregroundStyle(.secondary)
             }
         }
         .help("Only changes when it is beaten. Recording and Reset don't affect it.")
@@ -103,21 +108,21 @@ struct BandPanel: View {
     @ViewBuilder private var headroom: some View {
         if let h = snapshot.headroom {
             Text(h < 0.1 ? "No room left: the recording is clipping" : "\(signed(Double(h))) dB before the recording clips")
-                .font(.callout.weight(.semibold)).monospacedDigit()
+                .type(.callout, .semibold).monospacedDigit()
                 .foregroundStyle(h < 1 ? Palette.bad : h < 4 ? Palette.warn : Palette.good)
                 .help("Based on the highest master peak of the last 10 seconds")
         } else {
-            Text("No signal on the master").font(.callout).foregroundStyle(.secondary)
+            Text("No signal on the master").type(.callout).foregroundStyle(.secondary)
         }
     }
 
     private func lane(_ name: String, _ range: String, _ color: Color, _ band: KeyPath<BandMeter.Block, Float>) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 10 * scale) {
             VStack(alignment: .leading) {
-                Text(name).font(.callout.weight(.semibold)).foregroundStyle(color)
-                Text(range).font(.caption2).foregroundStyle(.secondary)
+                Text(name).type(.callout, .semibold).foregroundStyle(color)
+                Text(range).type(.caption).foregroundStyle(.secondary)
             }
-            .frame(width: 104, alignment: .leading)
+            .frame(width: 104 * scale, alignment: .leading)
             Canvas { g, size in
                 let step = size.width / CGFloat(MeterBank.historyBlocks)
                 let start = MeterBank.historyBlocks - snapshot.master.count
@@ -131,8 +136,8 @@ struct BandPanel: View {
                 g.fill(normal, with: .color(color))
                 g.fill(clipped, with: .color(Palette.bad))
             }
-            .frame(height: 52)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 6))
+            .frame(minHeight: 52 * scale, maxHeight: fills ? .infinity : 52 * scale)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: 6 * scale))
             .accessibilityLabel("\(name) band over the last 30 seconds")
         }
     }
@@ -145,20 +150,20 @@ struct ClipPanel: View {
     var body: some View {
         Panel {
             HStack(alignment: .firstTextBaseline) {
-                Text("Clips").font(.headline)
-                Text("on the master, since the app opened").font(.caption).foregroundStyle(.secondary)
+                Text("Clips").type(.headline)
+                Text("on the master, since the app opened").type(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text("\(log.moments.count)").font(.title3.weight(.semibold)).monospacedDigit()
+                Text("\(log.moments.count)").type(.title3, .semibold).monospacedDigit()
                     .foregroundStyle(log.moments.isEmpty ? Palette.good : Palette.bad)
             }
-            if log.moments.isEmpty { Text("None so far").font(.callout).foregroundStyle(.secondary) }
+            if log.moments.isEmpty { Text("None so far").type(.callout).foregroundStyle(.secondary) }
             // Newest first; the file has them all.
             ForEach(log.moments.suffix(shown).reversed(), id: \.date) { moment in
                 let lines = ClipLog.lines(moment)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(lines[0]).font(.callout.weight(.medium)).foregroundStyle(Palette.bad)
+                    Text(lines[0]).type(.callout, .medium).foregroundStyle(Palette.bad)
                     ForEach(lines.dropFirst(), id: \.self) {
-                        Text($0).font(.callout).lineLimit(1).truncationMode(.middle)
+                        Text($0).type(.callout).lineLimit(1).truncationMode(.middle)
                     }
                 }
                 .monospacedDigit()
@@ -177,9 +182,9 @@ struct SetupPanel: View {
         let others = (1...4).filter { $0 != free + 1 }.map { "CH\($0)" }.joined(separator: ", ")
         Panel {
             Text("Experimental: not yet tried on a real \(model.profile.name)")
-                .font(.headline).foregroundStyle(Palette.warn)
+                .type(.headline).foregroundStyle(Palette.warn)
             Text("In Pioneer's settings utility, under Mixer Output, set \(others) to their Timecode input (CD/LINE or DIGITAL, matching how each player is connected) and CH\(free + 1) to REC OUT.")
-                .font(.callout).fixedSize(horizontal: false, vertical: true)
+                .type(.callout).fixedSize(horizontal: false, vertical: true)
             Picker("Feed used for recording", selection: Binding(get: { free }, set: model.selectRecordChannel)) {
                 ForEach(0..<4) { Text("CH \($0 + 1)").tag($0) }
             }
@@ -191,26 +196,30 @@ struct SetupPanel: View {
 }
 
 struct TracklistPanel: View {
+    @Environment(\.uiScale) private var scale
     @ObservedObject var model: AppModel
     var shown = 4
 
     var body: some View {
         Panel {
             HStack(alignment: .firstTextBaseline) {
-                Text("Tracklist").font(.headline)
-                Text(model.recording ? "this recording" : "since the app opened").font(.caption).foregroundStyle(.secondary)
+                Text("Tracklist").type(.headline)
+                Text(model.recording ? "this recording" : "since the app opened").type(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Toggle("Keep a tracklist", isOn: $model.tracklistEnabled)
-                    .toggleStyle(.switch).controlSize(.small)
+                // A setting, not something to read from across the booth.
+                if scale == 1 {
+                    Toggle("Keep a tracklist", isOn: $model.tracklistEnabled)
+                        .toggleStyle(.switch).controlSize(.small)
+                }
             }
             if model.tracklistEnabled {
-                Text(model.tracklistStatus).font(.callout).foregroundStyle(.secondary)
+                Text(model.tracklistStatus).type(.callout).foregroundStyle(.secondary)
                 // The latest few; the file has them all.
                 ForEach(model.tracklistLines.suffix(shown), id: \.self) {
-                    Text($0).font(.callout).monospacedDigit().lineLimit(1).truncationMode(.tail)
+                    Text($0).type(.callout).monospacedDigit().lineLimit(1).truncationMode(.tail)
                 }
                 Text("A track is listed once it has played for \(Int(Tracklist.minimum)) seconds without stopping.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .type(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -218,6 +227,8 @@ struct TracklistPanel: View {
 }
 
 struct ChannelPanel: View {
+    @Environment(\.uiScale) private var scale
+    @Environment(\.fills) private var fills
     let profile: MixerProfile
     let snapshot: MeterBank.Snapshot
     let controls: [ChannelControls]
@@ -228,80 +239,81 @@ struct ChannelPanel: View {
         let comparisons = Comparison.of(snapshot.channels)
         Panel {
             HStack(alignment: .firstTextBaseline) {
-                Text("Input channels").font(.headline)
-                Text("before gain, EQ and fader").font(.caption).foregroundStyle(.secondary)
+                Text("Input channels").type(.headline)
+                Text("before gain, EQ and fader").type(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Reset maximums", action: resetAll)
+                Button("Reset maximums", action: resetAll).scaledButton()
             }
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 10 * scale) {
                 ForEach(0..<snapshot.channels.count, id: \.self) { i in
                     if profile.channels[i] == nil { unmetered(i) }
                     else { column(i, snapshot.channels[i], comparisons[i]) }
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
+            .fixedSize(horizontal: false, vertical: !fills) // equal columns, as tall as needed
             if profile.reportsControls && controls.allSatisfy({ $0 == ChannelControls() }) {
                 Text("To see trim, EQ and fader positions, turn on MIDI on the mixer, then hold its START/STOP button for a second.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .type(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private func column(_ i: Int, _ r: ChannelMeter.Reading, _ c: Comparison) -> some View {
-        VStack(spacing: 5) {
-            Text("CH \(i + 1)").font(.headline)
+        VStack(spacing: 5 * scale) {
+            Text("CH \(i + 1)").type(.headline)
             GeometryReader { g in
                 ZStack(alignment: .bottom) {
-                    RoundedRectangle(cornerRadius: 4).fill(Palette.track)
+                    RoundedRectangle(cornerRadius: 4 * scale).fill(Palette.track)
                     Rectangle()
                         .fill(r.level >= 0.89 ? Palette.bad : r.level >= 0.5 ? Palette.warn : Palette.good)
                         .frame(height: g.size.height * height(r.level))
                     if let p = r.maxPeak {
-                        Rectangle().fill(.primary).frame(height: 2)
-                            .offset(y: -max(0, g.size.height * height(p) - 2))
+                        Rectangle().fill(.primary).frame(height: 2 * scale)
+                            .offset(y: -max(0, g.size.height * height(p) - 2 * scale))
                     }
                 }
             }
-            .frame(width: 18, height: 110)
+            .frame(width: (fills ? 28 : 18) * scale)
+            .frame(minHeight: 110 * scale, maxHeight: fills ? .infinity : 110 * scale)
             .accessibilityLabel("Channel \(i + 1) level")
-            Text("Max peak").font(.caption2).foregroundStyle(.secondary)
+            Text("Max peak").type(.caption).foregroundStyle(.secondary)
             Text(r.maxPeak.map { "\(signed(Double(Level.db($0)))) dB" } ?? "—")
-                .font(.title3.weight(.semibold)).monospacedDigit()
-            Text("Max loudness").font(.caption2).foregroundStyle(.secondary)
+                .type(.title3, .semibold).monospacedDigit()
+            Text("Max loudness").type(.caption).foregroundStyle(.secondary)
             Text(r.maxLoudness.map { "\(signed($0)) LUFS" } ?? "—")
-                .font(.title3.weight(.semibold)).monospacedDigit()
+                .type(.title3, .semibold).monospacedDigit()
             advice(c)
             if profile.reportsControls { positions(i < controls.count ? controls[i] : ChannelControls()) }
-            Button("Reset") { reset(i) }.controlSize(.small)
+            Button("Reset") { reset(i) }.scaledButton(small: true)
                 .accessibilityLabel("Reset channel \(i + 1)")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .padding(.vertical, 10)
-        .background(Palette.well, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 10 * scale)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: 10 * scale))
     }
 
     /// The channel whose feed carries the recording.
     private func unmetered(_ i: Int) -> some View {
-        VStack(spacing: 8) {
-            Text("CH \(i + 1)").font(.headline)
+        VStack(spacing: 8 * scale) {
+            Text("CH \(i + 1)").type(.headline)
             Spacer()
-            Text("Used for recording").font(.callout.weight(.medium))
-            Text("Not metered").font(.caption)
+            Text("Used for recording").type(.callout, .medium)
+            Text("Not metered").type(.caption)
             Spacer()
         }
         .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 10)
-        .background(Palette.well.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 10 * scale)
+        .background(Palette.well.opacity(0.5), in: RoundedRectangle(cornerRadius: 10 * scale))
     }
 
     /// Where the knobs are, as a share of their travel. The mixer doesn't say what that is in dB.
     private func positions(_ c: ChannelControls) -> some View {
         func pct(_ v: UInt8?) -> String { v.map { "\(Int((Double($0) / 127 * 100).rounded()))%" } ?? "—" }
         let rows = [("Trim", c.trim), ("High", c.high), ("Mid", c.mid), ("Low", c.low), ("Fader", c.fader)]
-        return Grid(horizontalSpacing: 10, verticalSpacing: 1) {
+        return Grid(horizontalSpacing: 10 * scale, verticalSpacing: scale) {
             ForEach(rows, id: \.0) { name, value in
                 GridRow {
                     Text(name).foregroundStyle(.secondary).gridColumnAlignment(.leading)
@@ -309,7 +321,7 @@ struct ChannelPanel: View {
                 }
             }
         }
-        .font(.caption)
+        .type(.caption)
     }
 
     private func advice(_ c: Comparison) -> some View {
@@ -320,7 +332,7 @@ struct ChannelPanel: View {
         case .matches(let other): ("Matches CH \(other + 1)", Palette.good)
         case .quieter(let other, let db): ("\(signed(db)) dB quieter than CH \(other + 1)", Palette.mid)
         }
-        return Text(text).font(.callout.weight(.medium)).foregroundStyle(color)
-            .lineLimit(2).multilineTextAlignment(.center).frame(height: 34)
+        return Text(text).type(.callout, .medium).foregroundStyle(color)
+            .lineLimit(2).multilineTextAlignment(.center).frame(height: 34 * scale)
     }
 }

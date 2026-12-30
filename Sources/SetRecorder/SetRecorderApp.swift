@@ -86,24 +86,26 @@ struct StatusRow: View {
 
 struct MasterMeters: View {
     @ObservedObject var model: AppModel
+    @Environment(\.uiScale) private var scale
 
     var body: some View {
-        VStack(spacing: 5) { Meter(db: model.left); Meter(db: model.right) }
+        VStack(spacing: 5 * scale) { Meter(db: model.left); Meter(db: model.right) }
             .accessibilityLabel("Master level")
     }
 }
 
 struct RecordButton: View {
     @ObservedObject var model: AppModel
+    @Environment(\.uiScale) private var scale
 
     var body: some View {
         let off = model.micDenied || (!model.connected && !model.recording)
         Button(action: model.toggle) {
             Label(model.recording ? "Stop" : "Record", systemImage: model.recording ? "stop.fill" : "circle.fill")
-                .font(.title2.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 52)
+                .type(.title2, .semibold)
+                .frame(maxWidth: .infinity, minHeight: 52 * scale)
                 .foregroundStyle(.white)
-                .background(model.recording ? Color(white: 0.35) : .red, in: RoundedRectangle(cornerRadius: 10))
+                .background(model.recording ? Color(white: 0.35) : .red, in: RoundedRectangle(cornerRadius: 10 * scale))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -128,7 +130,7 @@ struct Notices: View {
 
         ForEach(model.warnings, id: \.self) { w in
             Label(w, systemImage: "exclamationmark.triangle.fill")
-                .font(.callout).foregroundStyle(.orange)
+                .type(.callout).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -284,6 +286,7 @@ struct MainView: View {
 
 struct Meter: View {
     let db: Float
+    @Environment(\.uiScale) private var scale
 
     var body: some View {
         GeometryReader { g in
@@ -293,6 +296,6 @@ struct Meter: View {
                     .frame(width: g.size.width * CGFloat(max(0, min(1, (db + 60) / 60))))
             }
         }
-        .frame(height: 8)
+        .frame(height: 8 * scale)
     }
 }
