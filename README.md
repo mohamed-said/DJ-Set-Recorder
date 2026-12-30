@@ -40,7 +40,7 @@ When trying it for the first time, run `swift build -c release --product coretes
 
 The Xone:96 sends channels 1–4 over USB straight from their input sockets, **before gain, EQ and fader**. They show how loud a track is at its source, not where your knobs are, so set the gain using the mixer's own lights. Sources played over USB from a computer, and channels A and B, don't appear.
 
-A channel's maximums reset after 10 seconds of silence, or with its Reset button.
+An estimate (≈) appears after one second of sound and becomes exact after three. "Now" is the last three seconds; the maximum is the loudest three seconds since the channel started playing. When a channel plays again after two seconds or more of silence, it is measured afresh, so a new track never keeps the old one's figure. This works from the sound alone, without a network connection to the players. Ten seconds of silence, or the Reset button, clears the channel.
 
 ## Automatic tracklist
 

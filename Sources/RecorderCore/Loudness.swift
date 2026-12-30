@@ -62,22 +62,32 @@ public struct ChannelMeter {
         public var maxPeak: Float?
         /// Loudest 3-second stretch since the last reset, in LUFS. Nil until 3 seconds are heard.
         public var maxLoudness: Double?
-        public init(level: Float = 0, maxPeak: Float? = nil, maxLoudness: Double? = nil) {
-            (self.level, self.maxPeak, self.maxLoudness) = (level, maxPeak, maxLoudness)
+        /// Loudness of the latest 3 seconds, in LUFS, or of what there is after the first
+        /// second. Nil when nothing is playing.
+        public var now: Double?
+        public init(level: Float = 0, maxPeak: Float? = nil, maxLoudness: Double? = nil, now: Double? = nil) {
+            (self.level, self.maxPeak, self.maxLoudness, self.now) = (level, maxPeak, maxLoudness, now)
         }
+
+        /// What channels are compared by: the maximum, or an estimate until there is one.
+        public var loudness: Double? { maxLoudness ?? now }
+        public var isEstimate: Bool { maxLoudness == nil && now != nil }
     }
 
     static let windowBlocks = 30 // 3 s
-    static let resetBlocks = 100 // 10 s of silence: a new track is coming
+    static let enoughBlocks = 10 // 1 s of sound: enough for an estimate
+    static let pauseBlocks = 10  // 1 s of silence: nothing is playing now
+    /// 2 s of silence: what plays next is measured afresh. Longer than a one-bar break at
+    /// 120 BPM, shorter than it takes to load a track and start it.
+    static let gapBlocks = 20
+    static let resetBlocks = 100 // 10 s of silence: forget what was there
 
     public private(set) var reading = Reading()
-    /// Loudness of the latest 3 seconds, in LUFS.
-    public private(set) var shortTerm: Double?
 
     private let blockSize: Int
     private var shelfL, shelfR, highL, highR: Biquad
     private var count = 0, energy = 0.0, peak: Float = 0
-    private var window: [Double] = []
+    private var window: [(energy: Double, heard: Bool)] = []
     private var silentBlocks = 0
     private let resetsOnSilence: Bool
 
@@ -107,8 +117,10 @@ public struct ChannelMeter {
     public mutating func reset() {
         reading.maxPeak = nil
         reading.maxLoudness = nil
-        shortTerm = nil
+        reading.now = nil
         window = []
+        // The unfinished block too, or the end of the old track would count towards the new one.
+        (count, energy, peak) = (0, 0, 0)
     }
 
     private mutating func closeBlock() {
@@ -121,18 +133,30 @@ public struct ChannelMeter {
             silentBlocks += 1
             if resetsOnSilence, silentBlocks >= ChannelMeter.resetBlocks { reset(); return }
         } else {
+            // Loading a track takes longer than this, and it needs no help from the players.
+            // The old maximum stays up until then, so pausing alone loses nothing.
+            if resetsOnSilence, silentBlocks >= ChannelMeter.gapBlocks { reset() }
             silentBlocks = 0
         }
         // Nothing is measured until the first sound, so leading silence can't count.
         guard p >= Level.silence || reading.maxPeak != nil else { return }
 
         reading.maxPeak = max(reading.maxPeak ?? 0, p)
-        window.append(mean)
+        window.append((mean, p >= Level.silence))
         if window.count > ChannelMeter.windowBlocks { window.removeFirst() }
-        guard window.count == ChannelMeter.windowBlocks else { return }
-        let lufs = -0.691 + 10 * log10(window.reduce(0, +) / Double(window.count))
-        shortTerm = lufs
-        if lufs.isFinite { reading.maxLoudness = max(reading.maxLoudness ?? -.infinity, lufs) }
+        let heard = window.filter(\.heard)
+        // A tap on the cue button says nothing about the track.
+        guard heard.count >= ChannelMeter.enoughBlocks, silentBlocks < ChannelMeter.pauseBlocks else {
+            reading.now = nil
+            return
+        }
+        let full = window.count == ChannelMeter.windowBlocks
+        let used = full ? window : heard
+        let lufs = -0.691 + 10 * log10(used.reduce(0) { $0 + $1.energy } / Double(used.count))
+        guard lufs.isFinite else { return }
+        reading.now = lufs
+        // Only whole 3-second windows count, so an early estimate never sticks.
+        if full { reading.maxLoudness = max(reading.maxLoudness ?? -.infinity, lufs) }
     }
 }
 
@@ -215,7 +239,7 @@ public struct MixPeak: Equatable {
 /// How one channel's track compares with the loudest of them.
 public enum Comparison: Equatable {
     case noSignal
-    /// Heard, but not for 3 seconds yet.
+    /// Heard, but not for a second yet.
     case listening
     case loudest
     case matches(Int)
@@ -223,10 +247,10 @@ public enum Comparison: Equatable {
 
     public static func of(_ channels: [ChannelMeter.Reading]) -> [Comparison] {
         let top = channels.indices
-            .compactMap { i in channels[i].maxLoudness.map { (index: i, lufs: $0) } }
+            .compactMap { i in channels[i].loudness.map { (index: i, lufs: $0) } }
             .max { $0.lufs < $1.lufs }
         return channels.indices.map { i in
-            guard let own = channels[i].maxLoudness, let top else {
+            guard let own = channels[i].loudness, let top else {
                 return channels[i].maxPeak == nil ? .noSignal : .listening
             }
             if i == top.index { return .loudest }

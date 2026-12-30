@@ -496,14 +496,14 @@ func loudness() throws {
         for level in [-23.0, -33] {
             var m = ChannelMeter(sampleRate: rate)
             measure(&m, sine(1000, db: level, seconds: 5, rate: rate))
-            check(close(m.shortTerm, level) && close(m.reading.maxLoudness, level),
-                  "EBU sine at \(Int(level)) dBFS, \(rate / 1000) kHz: \(String(format: "%.2f", m.shortTerm ?? 0)) LUFS")
+            check(close(m.reading.now, level) && close(m.reading.maxLoudness, level),
+                  "EBU sine at \(Int(level)) dBFS, \(rate / 1000) kHz: \(String(format: "%.2f", m.reading.now ?? 0)) LUFS")
         }
         // EBU Tech 3341 case 9: alternating 1.34 s at -20 and 1.66 s at -30 holds -23 LUFS short-term.
         var m = ChannelMeter(sampleRate: rate)
         let cycle = sine(1000, db: -20, seconds: 1.34, rate: rate) + sine(1000, db: -30, seconds: 1.66, rate: rate)
         for _ in 0..<5 { measure(&m, cycle) }
-        check(close(m.shortTerm, -23) && close(m.reading.maxLoudness, -23), "EBU 3-second window case at \(rate / 1000) kHz")
+        check(close(m.reading.now, -23) && close(m.reading.maxLoudness, -23), "EBU 3-second window case at \(rate / 1000) kHz")
     }
 
     var m = ChannelMeter(sampleRate: 44100)
@@ -687,6 +687,56 @@ func difference() throws {
     func r(_ l: Double) -> ChannelMeter.Reading { .init(maxPeak: 0.5, maxLoudness: l) }
     check(Comparison.of([r(-10.49), r(-10.5), r(-14), r(-10)])
             == [.matches(3), .quieter(than: 3, db: 0.5), .quieter(than: 3, db: 4), .loudest], "under 0.5 dB counts as a match, and the right channel is named")
+}
+
+/// Following along: quick first answers, and a new track recognised by ear.
+func live() throws {
+    func quiet(_ s: Double, _ rate: Double) -> [Float] { [Float](repeating: 0.0001, count: Int(s * rate) * 2) } // an idle input's noise
+    for rate in [44100.0, 48000] {
+        func tone(_ db: Double, _ s: Double) -> [Float] { sine(1000, db: db, seconds: s, rate: rate) }
+        var m = ChannelMeter(sampleRate: rate)
+        measure(&m, quiet(1, rate)); measure(&m, tone(-8, 0.85))
+        check(m.reading.loudness == nil, "nothing is claimed before a second of sound")
+        measure(&m, tone(-8, 0.35))
+        check(m.reading.isEstimate && close(m.reading.loudness, -8, within: 0.5), "then there's an estimate")
+        measure(&m, tone(-8, 3))
+        check(!m.reading.isEstimate && close(m.reading.maxLoudness, -8, within: 0.05), "which 3 seconds make exact")
+        measure(&m, tone(-20, 3.2))
+        check(close(m.reading.now, -20) && close(m.reading.maxLoudness, -8, within: 0.05), "now follows the music, the maximum stays")
+        measure(&m, quiet(1.92, rate)); measure(&m, tone(-20, 0.1)) // a bar at 125 BPM
+        check(close(m.reading.maxLoudness, -8, within: 0.05), "a silent bar in a track changes nothing")
+        measure(&m, quiet(2.2, rate))
+        check(close(m.reading.maxLoudness, -8, within: 0.05) && m.reading.now == nil, "stopping keeps the maximum on show")
+        measure(&m, tone(-16, 0.2))
+        check(m.reading.maxLoudness == nil && close(m.reading.maxPeak.map { Double(Level.db($0)) }, -16), "the next track starts afresh")
+        measure(&m, quiet(0.5, rate))
+        check(m.reading.loudness == nil, "and a tap on cue isn't judged")
+        measure(&m, quiet(3, rate))
+        check(m.reading.loudness == nil, "nor is it after a while")
+        measure(&m, tone(-16, 8))
+        check(close(m.reading.maxLoudness, -16, within: 0.05), "the new reading is the new track's alone: \(String(format: "%.2f", m.reading.maxLoudness ?? 0)) LUFS")
+        // By hand, at a moment that isn't on the 100 ms grid.
+        measure(&m, tone(-8, 0.05)); m.reset(); measure(&m, tone(-16, 5))
+        check(close(m.reading.maxLoudness, -16, within: 0.05) && close(m.reading.maxPeak.map { Double(Level.db($0)) }, -16, within: 0.05),
+              "the Reset button leaves nothing of the old sound behind")
+        var mix = ChannelMeter(sampleRate: rate, resetsOnSilence: false)
+        measure(&mix, tone(-8, 4)); measure(&mix, quiet(15, rate)); measure(&mix, tone(-16, 4))
+        check(close(mix.reading.maxLoudness, -8, within: 0.05), "the meter for the whole mix never starts afresh")
+    }
+    let c = Comparison.of([.init(maxPeak: 0.5, maxLoudness: -8), .init(maxPeak: 0.5, now: -12), .init(maxPeak: 0.5)])
+    check(c == [.loudest, .quieter(than: 0, db: 4), .listening], "an estimate is compared too")
+
+    // How good the early estimate is, on music-like audio.
+    var worst = 0.0
+    for seed in 0..<20 {
+        let s = track(seed: seed, seconds: 3, rate: 44100)
+        var m = ChannelMeter(sampleRate: 44100)
+        measure(&m, Array(s[..<(44100 * 2)]))
+        let early = m.reading.loudness!
+        measure(&m, Array(s[(44100 * 2)...]))
+        worst = max(worst, abs(early - m.reading.maxLoudness!))
+    }
+    print("  info  after 1 s the estimate is within \(String(format: "%.1f", worst)) dB of the 3 s figure")
 }
 
 func bands() throws {
@@ -1139,7 +1189,7 @@ func link() throws {
 let groups: [String: () throws -> Void] = [
     "tracklist": tracklist, "cliplog": cliplog, "djlink": djlink, "link": link,
     "profiles": profiles, "midi": midi, "devices": devices,
-    "loudness": loudness, "compare": compare, "difference": difference, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
+    "loudness": loudness, "compare": compare, "difference": difference, "live": live, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
     "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,
     "exact": exact, "long": long, "large": large, "disk": disk, "gaps": gaps,
     "crash": crash, "unplug": unplug, "blackhole": blackhole, "xone": xone,

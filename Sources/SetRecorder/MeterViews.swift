@@ -251,7 +251,7 @@ struct ChannelPanel: View {
             HStack(alignment: .top, spacing: 10 * scale) {
                 ForEach(0..<snapshot.channels.count, id: \.self) { i in
                     if profile.channels[i] == nil { unmetered(i) }
-                    else { column(i, snapshot.channels[i], comparisons[i]) }
+                    else { column(i, snapshot.channels[i], comparisons[i], estimate: isEstimate(i, comparisons[i])) }
                 }
             }
             .fixedSize(horizontal: false, vertical: !fills) // equal columns, as tall as needed
@@ -263,7 +263,7 @@ struct ChannelPanel: View {
         }
     }
 
-    private func column(_ i: Int, _ r: ChannelMeter.Reading, _ c: Comparison) -> some View {
+    private func column(_ i: Int, _ r: ChannelMeter.Reading, _ c: Comparison, estimate: Bool) -> some View {
         VStack(spacing: 5 * scale) {
             Text("CH \(i + 1)").type(.headline)
             GeometryReader { g in
@@ -285,9 +285,11 @@ struct ChannelPanel: View {
             Text(r.maxPeak.map { "\(signed(Double(Level.db($0)))) dB" } ?? "—")
                 .type(.title3, .semibold).monospacedDigit()
             Text("Max loudness").type(.caption).foregroundStyle(.secondary)
-            Text(r.maxLoudness.map { "\(signed($0)) LUFS" } ?? "—")
+            Text(r.loudness.map { "\(r.isEstimate ? "≈ " : "")\(signed($0)) LUFS" } ?? "—")
                 .type(.title3, .semibold).monospacedDigit()
-            advice(c)
+            Text(r.now.map { "Now \(signed($0))" } ?? "Now —")
+                .type(.callout).monospacedDigit().foregroundStyle(.secondary)
+            advice(c, estimate: estimate)
             if profile.reportsControls { positions(i < controls.count ? controls[i] : ChannelControls()) }
             Button("Reset") { reset(i) }.scaledButton(small: true)
                 .accessibilityLabel("Reset channel \(i + 1)")
@@ -328,13 +330,23 @@ struct ChannelPanel: View {
         .type(.caption)
     }
 
-    private func advice(_ c: Comparison) -> some View {
+    /// Whether this channel, or the one it is compared with, has been heard for under 3 seconds.
+    private func isEstimate(_ i: Int, _ c: Comparison) -> Bool {
+        switch c {
+        case .matches(let other), .quieter(let other, _):
+            snapshot.channels[i].isEstimate || snapshot.channels[other].isEstimate
+        case .noSignal, .listening, .loudest: false
+        }
+    }
+
+    private func advice(_ c: Comparison, estimate: Bool) -> some View {
         let (text, color): (String, Color) = switch c {
         case .noSignal: ("No signal", .secondary)
         case .listening: ("Listening…", .secondary)
         case .loudest: ("Loudest", Palette.good)
-        case .matches(let other): ("Matches CH \(other + 1)", Palette.good)
-        case .quieter(let other, let db): ("\(signed(db)) dB quieter than CH \(other + 1)", Palette.mid)
+        case .matches(let other): ("\(estimate ? "About matches" : "Matches") CH \(other + 1)", Palette.good)
+        case .quieter(let other, let db): (estimate ? "About \(Int(max(1, db.rounded()))) dB quieter than CH \(other + 1)"
+                                       : "\(signed(db)) dB quieter than CH \(other + 1)", Palette.mid)
         }
         return Text(text).type(.callout, .medium).foregroundStyle(color)
             .lineLimit(2).multilineTextAlignment(.center).frame(height: 34 * scale)
