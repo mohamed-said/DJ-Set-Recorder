@@ -3,8 +3,10 @@ import Foundation
 public struct TrackInfo: Equatable {
     public var title = "", artist = "", key = ""
     public var bpm: Double?
-    public init(title: String = "", artist: String = "", key: String = "", bpm: Double? = nil) {
-        (self.title, self.artist, self.key, self.bpm) = (title, artist, key, bpm)
+    /// When each beat falls, in milliseconds from the start of the track.
+    public var beats: [UInt32]
+    public init(title: String = "", artist: String = "", key: String = "", bpm: Double? = nil, beats: [UInt32] = []) {
+        (self.title, self.artist, self.key, self.bpm, self.beats) = (title, artist, key, bpm, beats)
     }
 }
 
@@ -101,9 +103,9 @@ public struct Tracklist {
         ([title, ""] + lines(stamp: stamp) + (footer.map { ["", $0] } ?? [])).joined(separator: "\n") + "\n"
     }
 
-    /// Where the tracklist of a recording goes: beside it, without replacing anything already there.
-    public static func url(for recording: URL) -> URL {
-        let base = recording.deletingPathExtension().path + " tracklist"
+    /// Where the notes on a recording go: beside it, without replacing anything already there.
+    public static func url(for recording: URL, kind: String = "tracklist") -> URL {
+        let base = recording.deletingPathExtension().path + " " + kind
         var url = URL(fileURLWithPath: base + ".txt"), n = 2
         while FileManager.default.fileExists(atPath: url.path) {
             url = URL(fileURLWithPath: "\(base) \(n).txt"); n += 1

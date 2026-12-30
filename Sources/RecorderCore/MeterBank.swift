@@ -10,13 +10,15 @@ public final class MeterBank {
     public struct Clip: Equatable {
         public let date: Date
         public let low, mid, high: Float
+        public init(date: Date, low: Float, mid: Float, high: Float) {
+            (self.date, self.low, self.mid, self.high) = (date, low, mid, high)
+        }
     }
 
     public struct Snapshot: Equatable {
         public var channels = [ChannelMeter.Reading](repeating: .init(), count: 4)
         /// Newest last.
         public var master: [BandMeter.Block] = []
-        public var lastClip: Clip?
         /// The master's maxima since the last `resetMix`.
         public var mix = ChannelMeter.Reading()
         public init() {}
@@ -37,6 +39,7 @@ public final class MeterBank {
     private var bands: BandMeter
     private var mix: ChannelMeter
     private var state = Snapshot()
+    private var clips: [Clip] = [] // clipped blocks nobody has collected yet
     private var running = true
     private let chunk = 4096
     private let scratch: UnsafeMutablePointer<Float>
@@ -99,7 +102,6 @@ public final class MeterBank {
 
     public func resetAll() {
         for i in 0..<4 { reset(channel: i) }
-        clearClip()
     }
 
     public func resetMix() {
@@ -108,9 +110,11 @@ public final class MeterBank {
         state.mix = mix.reading
     }
 
-    public func clearClip() {
+    /// The master blocks that clipped since the last call.
+    public func takeClips() -> [Clip] {
         lock.lock(); defer { lock.unlock() }
-        state.lastClip = nil
+        defer { clips = [] }
+        return clips
     }
 
     private func analyse(_ index: Int, _ samples: UnsafeBufferPointer<Float>) {
@@ -124,8 +128,8 @@ public final class MeterBank {
         state.mix = mix.reading
         for block in bands.process(samples) {
             state.master.append(block)
-            if block.peak >= Level.clip {
-                state.lastClip = Clip(date: Date(), low: block.low, mid: block.mid, high: block.high)
+            if block.peak >= Level.clip, clips.count < 600 {
+                clips.append(Clip(date: Date(), low: block.low, mid: block.mid, high: block.high))
             }
         }
         if state.master.count > MeterBank.historyBlocks {

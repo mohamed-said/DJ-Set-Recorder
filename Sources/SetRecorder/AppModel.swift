@@ -55,16 +55,25 @@ import RecorderCore
     @Published private(set) var tracklistLines: [String] = []
     private var link: DJLinkMonitor?
 
+    /// A text file that is rewritten when its contents change.
+    private struct NoteFile {
+        var url: URL?
+        var written = ""
+    }
+
     /// A tracklist and the file it goes to.
     private struct Log {
         var list = Tracklist()
-        var url: URL?
-        var written = ""
+        var file = NoteFile()
     }
     /// The current or last recording, timed by position in the audio.
     private var setLog = Log()
     /// Everything since the app opened, recording or not, timed by the time of day.
     private var sessionLog = Log()
+    /// Every time the master clipped since the app opened.
+    @Published private(set) var clips = ClipLog()
+    private var sessionClipsFile = NoteFile()
+    private var setClipsFile = NoteFile()
     private let sessionName: String = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -148,13 +157,13 @@ import RecorderCore
 
     func toggle() {
         guard timer != nil else { return }
+        collectClips() // while it's still known whether they were recorded
         if recorder.wantsRecording {
             updateMixPeak()
             mixPeakHeld = true
             recorder.stop()
         } else {
             resetMixPeak()
-            recorder.input?.meters?.clearClip()
             recorder.record()
             lastSignal = Date()
         }
@@ -208,7 +217,7 @@ import RecorderCore
     func raiseQuality() { recorder.reconnect(); refresh() }
 
     func showFiles() {
-        let existing = (files + [setLog.url].compactMap { $0 }).filter { FileManager.default.fileExists(atPath: $0.path) }
+        let existing = (files + [setLog.file.url, setClipsFile.url].compactMap { $0 }).filter { FileManager.default.fileExists(atPath: $0.path) }
         if !existing.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(existing); return }
         try? FileManager.default.createDirectory(at: Library.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(Library.folder)
@@ -217,6 +226,7 @@ import RecorderCore
     func shutdown() {
         timer?.invalidate()
         midi?.close()
+        collectClips()
         updateTracklist()
         link?.shutdown()
         recorder.shutdown()
@@ -230,7 +240,7 @@ import RecorderCore
         let seen = link.snapshot()
         let recordingNow = recorder.wantsRecording
 
-        if recordingNow, !wasRecording { setLog = Log() }
+        if recordingNow, !wasRecording { setLog = Log(); setClipsFile = NoteFile() }
         let ended = wasRecording && !recordingNow
         wasRecording = recordingNow
 
@@ -241,6 +251,7 @@ import RecorderCore
         }
         setLog.list.name(seen.tracks)
         sessionLog.list.name(seen.tracks)
+        clips.name(seen.tracks)
 
         var failure: String?
         // A finished set's file is left alone.
@@ -249,6 +260,7 @@ import RecorderCore
         }
         let session = Library.folder.appendingPathComponent(sessionName)
         failure = save(&sessionLog, beside: session, stamp: Self.timeOfDay) ?? failure
+        failure = saveClips(recording: recordingNow || ended ? recorder.files.first : nil, session: session) ?? failure
 
         let lines = recordingNow ? setLog.list.lines() : sessionLog.list.lines(stamp: Self.timeOfDay)
         if lines != tracklistLines { tracklistLines = lines }
@@ -279,27 +291,59 @@ import RecorderCore
         Date(timeIntervalSinceReferenceDate: t).formatted(date: .omitted, time: .shortened)
     }
 
-    /// Rewritten whole on every change, so it's complete even after a crash. Track names
-    /// that arrive late are filled in. Returns what went wrong, if anything.
+    private func collectClips() {
+        guard let taken = recorder.input?.meters?.takeClips(), !taken.isEmpty else { return }
+        let seen = link?.snapshot() ?? DJLinkMonitor.Snapshot()
+        let recorded = recorder.wantsRecording && recorder.isWriting
+        let name = recorded ? recorder.files.first?.deletingPathExtension().lastPathComponent : nil
+        for clip in taken {
+            let time = recorded ? max(0, recorder.elapsedSeconds + clip.date.timeIntervalSinceNow) : nil
+            clips.add(clip, playing: seen.playing, beats: seen.beats, loaded: seen.tracks, recording: name, recordingTime: time)
+        }
+    }
+
+    /// Tracklists and clip lists are rewritten whole, so they're complete even after a
+    /// crash, and names that arrive late are filled in. Returns what went wrong, if anything.
     private func save(_ log: inout Log, beside recording: URL, footer: String? = nil,
                       stamp: (Double) -> String = Tracklist.clock) -> String? {
         guard !log.list.entries.isEmpty else { return nil }
-        let url = log.url ?? Tracklist.url(for: recording)
         let text = log.list.text(title: recording.deletingPathExtension().lastPathComponent, footer: footer, stamp: stamp)
-        guard text != log.written else { return nil }
+        return write(text, to: &log.file, beside: recording, kind: "tracklist")
+    }
+
+    private func saveClips(recording: URL?, session: URL) -> String? {
+        var failure: String?
+        if let recording {
+            let name = recording.deletingPathExtension().lastPathComponent
+            let own = clips.moments.filter { $0.recording == name }
+            if !own.isEmpty {
+                failure = write(ClipLog.text(own, title: name), to: &setClipsFile, beside: recording, kind: "clips")
+            }
+        }
+        if !clips.moments.isEmpty {
+            failure = write(ClipLog.text(clips.moments, title: sessionName), to: &sessionClipsFile,
+                            beside: session, kind: "clips") ?? failure
+        }
+        return failure
+    }
+
+    private func write(_ text: String, to file: inout NoteFile, beside recording: URL, kind: String) -> String? {
+        guard text != file.written else { return nil }
+        let url = file.url ?? Tracklist.url(for: recording, kind: kind)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try text.write(to: url, atomically: true, encoding: .utf8)
-            log.url = url
-            log.written = text
+            file.url = url
+            file.written = text
             return nil
         } catch {
-            return "Couldn't save the tracklist: \(error.localizedDescription)"
+            return "Couldn't save the \(kind) file: \(error.localizedDescription)"
         }
     }
 
     private func tick() {
         ticks += 1
+        collectClips()
         if ticks % 10 == 0 { recorder.checkHealth(); midi?.poll(); refresh(); updateMixPeak(); updateTracklist() }
         let p = recorder.input?.session.takePeaks() ?? (left: 0, right: 0)
         if max(p.left, p.right) > 0.001 { lastSignal = Date() } // -60 dBFS
@@ -333,7 +377,8 @@ import RecorderCore
                 if Date().timeIntervalSince(lastSignal) > 15 {
                     w.append(silenceHint)
                 }
-                if recorder.clippedSamples > 0 { w.append("The signal has clipped. Lower the channel levels.") }
+                // Normally the clip list says when and on what; this covers meters that didn't start.
+                if recorder.clippedSamples > 0, i.meters == nil { w.append("The recording has clipped.") }
             }
         }
         if hoursLeft < 3 { w.append(String(format: "Disk space for only %.1f hours.", hoursLeft)) }

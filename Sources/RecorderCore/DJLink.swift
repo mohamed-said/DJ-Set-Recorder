@@ -16,6 +16,8 @@ public enum DJLink {
         /// Nil when nothing is loaded.
         public let track: TrackID?
         public let playing: Bool
+        /// Beat of the track under the playhead, if the player knows it.
+        public let beat: Int?
     }
 
     /// A keep-alive, as broadcast on port 50000.
@@ -30,7 +32,9 @@ public enum DJLink {
         let id = d[0x2c..<0x30].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
         let track = d[0x28] == 0 || id == 0 ? nil : TrackID(sourcePlayer: d[0x28], slot: d[0x29], type: d[0x2a], id: id)
         // 3 is playing, 4 looping. Cue-button previews (7) deliberately don't count.
-        return Status(player: d[0x21], track: track, playing: d[0x7b] == 3 || d[0x7b] == 4)
+        let beat = d[0xa0..<0xa4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+        return Status(player: d[0x21], track: track, playing: d[0x7b] == 3 || d[0x7b] == 4,
+                      beat: beat == 0 || beat == .max ? nil : Int(beat))
     }
 
     /// Announces us as `player`, laid out like a real player's keep-alive.
@@ -91,7 +95,8 @@ public enum DBServer {
         case 0x11: return .number(try big(4))
         case 0x14, 0x26:
             let n = Int(try big(4))
-            guard n <= 4096 else { throw ProtocolError() } // far more than any title needs
+            // Far more than any title, or the beat grid of an hours-long track, needs.
+            guard n <= (type == 0x14 ? 1 << 19 : 4096) else { throw ProtocolError() }
             if type == 0x14 { return .blob(n == 0 ? [] : try read(n)) }
             let bytes = n == 0 ? [] : try read(n * 2)
             let units = stride(from: 0, to: bytes.count, by: 2).map { UInt16(bytes[$0]) << 8 | UInt16(bytes[$0 + 1]) }
@@ -132,7 +137,7 @@ public enum DBServer {
         var info = TrackInfo()
         for _ in 0..<(count + 2) { // header, items, footer
             let m = try read(receive)
-            if m.kind == 0x4201 { return info }
+            if m.kind == 0x4201 { break }
             guard m.kind == 0x4101, m.arguments.count >= 7 else { continue }
             let value = m.arguments[1].number, text = DJLink.clean(m.arguments[3].string)
             switch m.arguments[6].number & 0xff {
@@ -143,6 +148,21 @@ public enum DBServer {
             default: break
             }
         }
+        // Only analysed tracks have a grid, and the names are worth keeping without it.
+        if track.type == 1 {
+            info.beats = (try? beatGrid(for: track, asking: asking, send: send, receive: receive)) ?? []
+        }
         return info
+    }
+
+    private static func beatGrid(for track: TrackID, asking: UInt8, send: ([UInt8]) throws -> Void, receive: Reader) throws -> [UInt32] {
+        let target = UInt32(asking) << 24 | 8 << 16 | UInt32(track.slot) << 8 | UInt32(track.type)
+        try send(message(transaction: 3, kind: 0x2204, arguments: [target, track.id]))
+        let m = try read(receive)
+        guard m.kind == 0x4602, m.arguments.count >= 4, case .blob(let data) = m.arguments[3] else { return [] }
+        // A 20-byte header, then 16 bytes a beat with the time at offset 4, little-endian.
+        return stride(from: 20, to: data.count - 15, by: 16).map { at in
+            (0..<4).reduce(UInt32(0)) { $0 | UInt32(data[at + 4 + $1]) << (8 * $1) }
+        }
     }
 }

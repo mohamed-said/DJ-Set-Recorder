@@ -20,6 +20,8 @@ public final class DJLinkMonitor {
         public var players: [Int] = []
         public var joinedAs: Int?
         public var playing: [Int: TrackID] = [:]
+        /// The beat each playing player is on.
+        public var beats: [Int: Int] = [:]
         public var tracks: [TrackID: TrackInfo] = [:]
         public var problem: Problem?
         public init() {}
@@ -150,12 +152,16 @@ public final class DJLinkMonitor {
             state.joinedAs = number.map(Int.init)
             state.problem = problem
             state.playing = [:]
+            state.beats = [:]
             // Forget what's no longer loaded, so a swapped USB stick is read afresh.
             let loaded = Set(statuses.values.compactMap(\.status.track))
             state.tracks = state.tracks.filter { loaded.contains($0.key) }
             for (player, s) in statuses {
                 guard let track = s.status.track else { continue }
-                if s.status.playing { state.playing[Int(player)] = track }
+                if s.status.playing {
+                    state.playing[Int(player)] = track
+                    state.beats[Int(player)] = s.status.beat
+                }
                 // Look up every loaded track once, so it's ready before it's needed.
                 if let n = number, state.tracks[track] == nil, !pending.contains(track), pending.count < 8,
                    let source = players[track.sourcePlayer]?.address {

@@ -268,6 +268,7 @@ struct MainView: View {
                     Text("The band and channel meters couldn't start. Recording still works.")
                         .font(.callout).foregroundStyle(.orange)
                 }
+                ClipPanel(log: model.clips)
                 TracklistPanel(model: model)
                 Footer(model: model)
             }

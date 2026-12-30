@@ -60,7 +60,6 @@ struct BandPanel: View {
             lane("High", "above 2.5 kHz", Palette.high, \.high)
             lane("Mid", "250 Hz – 2.5 kHz", Palette.mid, \.mid)
             lane("Low", "below 250 Hz", Palette.low, \.low)
-            if let c = snapshot.lastClip { Text(describe(c)).font(.callout).foregroundStyle(Palette.bad) }
         }
     }
 
@@ -137,12 +136,35 @@ struct BandPanel: View {
             .accessibilityLabel("\(name) band over the last 30 seconds")
         }
     }
+}
 
-    private func describe(_ c: MeterBank.Clip) -> String {
-        let bands = [("Low", c.low), ("Mid", c.mid), ("High", c.high)].sorted { $0.1 > $1.1 }
-        let text = bands.map { "\($0.0) \(signed(Double(Level.db($0.1)))) dB" }
-        let time = c.date.formatted(date: .omitted, time: .standard)
-        return "Clipped at \(time). Strongest band then: \(text[0]); also \(text[1]), \(text[2])."
+struct ClipPanel: View {
+    let log: ClipLog
+    var shown = 3
+
+    var body: some View {
+        Panel {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Clips").font(.headline)
+                Text("on the master, since the app opened").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(log.moments.count)").font(.title3.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle(log.moments.isEmpty ? Palette.good : Palette.bad)
+            }
+            if log.moments.isEmpty { Text("None so far").font(.callout).foregroundStyle(.secondary) }
+            // Newest first; the file has them all.
+            ForEach(log.moments.suffix(shown).reversed(), id: \.date) { moment in
+                let lines = ClipLog.lines(moment)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(lines[0]).font(.callout.weight(.medium)).foregroundStyle(Palette.bad)
+                    ForEach(lines.dropFirst(), id: \.self) {
+                        Text($0).font(.callout).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .monospacedDigit()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

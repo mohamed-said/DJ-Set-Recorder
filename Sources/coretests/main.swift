@@ -600,7 +600,7 @@ func meterbank() throws {
         push12(bank, levels: [0.5, 0.25, 0, 0.125, 0.9, 0.8], blocks: 400)
         var s = bank.snapshot()
         check(s.channels.map(\.maxPeak) == [0.5, 0.25, nil, 0.125], "each mixer channel reads its own USB pair")
-        check(s.master.count == 40 && close(s.headroom.map(Double.init), 1.94, within: 0.01) && s.lastClip == nil,
+        check(s.master.count == 40 && close(s.headroom.map(Double.init), 1.94, within: 0.01) && bank.takeClips().isEmpty,
               "master reads 11/12 and reports the room left")
         let c = Comparison.of(s.channels)
         check(c[0] == .loudest && c[2] == .noSignal, "comparison uses the channels only, not the louder master")
@@ -608,11 +608,11 @@ func meterbank() throws {
         else { check(false, "half the level reads 6 dB quieter") }
         push12(bank, levels: [0, 0, 0, 0, 0, 1], blocks: 20)
         s = bank.snapshot()
-        check(s.lastClip != nil && s.headroom == 0, "clipping on the master is noted")
+        check(!bank.takeClips().isEmpty && bank.takeClips().isEmpty && s.headroom == 0, "clipping on the master is noted, and handed over once")
         bank.reset(channel: 0)
         check(bank.snapshot().channels[0].maxPeak == nil && bank.snapshot().channels[1].maxPeak == 0.25, "one channel resets alone")
         bank.resetAll()
-        check(bank.snapshot().channels.allSatisfy { $0.maxPeak == nil } && bank.snapshot().lastClip == nil, "reset all clears the lot")
+        check(bank.snapshot().channels.allSatisfy { $0.maxPeak == nil }, "reset all clears the channels")
         push12(bank, levels: [0, 0, 0, 0, 0, 0.1], blocks: 3100)
         check(bank.snapshot().master.count == MeterBank.historyBlocks, "history stays at 30 s")
         bank.resetMix()
@@ -787,6 +787,30 @@ func tracklist() throws {
     check(first.lastPathComponent == "x Set tracklist.txt" && Tracklist.url(for: wav) != first, "an existing list is never replaced")
 }
 
+func cliplog() throws {
+    let a = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 10), b = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 11)
+    let start = Date(timeIntervalSinceReferenceDate: 1000)
+    func clip(_ after: Double, low: Float = 1, high: Float = 0.2) -> MeterBank.Clip {
+        .init(date: start.addingTimeInterval(after), low: low, mid: 0.3, high: high)
+    }
+    let info = TrackInfo(title: "Title", artist: "Artist", beats: (0..<600).map { UInt32($0) * 400 })
+    var log = ClipLog()
+    log.add(clip(0), playing: [1: a], beats: [1: 481], loaded: [:], recording: "Set", recordingTime: 2470)
+    log.add(clip(1.5, high: 1), playing: [1: a, 2: b], beats: [1: 485, 2: 1], loaded: [:], recording: "Set", recordingTime: 2471.5)
+    check(log.moments.count == 1 && log.moments[0].decks.count == 2 && abs(log.moments[0].duration - 1.6) < 0.001,
+          "clips close together are one moment")
+    check(log.moments[0].decks[0].beat == 481 && log.moments[0].decks[0].position == nil, "it keeps the first beat, awaiting the grid")
+    log.name([a: info])
+    check(log.moments[0].decks[0].position == 192, "the grid turns the beat into a time in the track")
+    let lines = ClipLog.lines(log.moments[0])
+    check(lines[0].contains("41:10 into the recording: clipped for 1.6 s, mostly low"), "says when, how long and which band")
+    check(lines[1] == "    Player 1: Artist - Title, at 03:12 in the track" && lines[2] == "    Player 2: unknown track, position unknown",
+          "and what was playing, and where")
+    log.add(clip(10), playing: [:], beats: [:], loaded: [:], recording: nil, recordingTime: nil)
+    check(log.moments.count == 2 && ClipLog.lines(log.moments[1])[1] == "    No player information"
+          && !ClipLog.lines(log.moments[1])[0].contains("recording"), "a later one is separate, recorded or not")
+}
+
 /// A pretend player on this Mac: announces itself, reports a playing track, serves its database.
 func djlink() throws {
     var ports = DJLinkMonitor.Ports()
@@ -838,6 +862,13 @@ func djlink() throws {
         reply(0x4101, [0, value, 0, text, 0, "", type, 0, 0, 0, 0, 0])
     }
 
+    func gridReply(_ data: [UInt8]) -> [UInt8] {
+        var out = reply(0x4602, [0x2204, 0, data.count])
+        out[14] = 4 // argument count: the blob follows
+        out[23] = 3 // its tag
+        return out + [0x14] + withUnsafeBytes(of: UInt32(data.count).bigEndian) { Array($0) } + data
+    }
+
     let query = sock(SOCK_STREAM, ports.database), db = sock(SOCK_STREAM, dbPort)
     Thread.detachNewThread {
         while true {
@@ -858,6 +889,13 @@ func djlink() throws {
                 try request()
                 give(c, reply(0x4001, [1, 0]) + item(0x04, 10, "Tîtle\nTwo") + item(0x07, 1, "Artist")
                         + item(0x0d, 14550, "") + item(0x0f, 2, "Am") + reply(0x4201, []))
+                try request()
+                var grid = [UInt8](repeating: 0, count: 20)
+                for beat in 0..<1500 { // bigger than any title field may be
+                    let ms = UInt32(beat) * 400
+                    grid += [1, 0, 0, 0] + withUnsafeBytes(of: ms.littleEndian) { Array($0) } + [UInt8](repeating: 0, count: 8)
+                }
+                give(c, gridReply(grid))
             } catch {}
             close(c)
         }
@@ -878,7 +916,7 @@ func djlink() throws {
     alive.replaceSubrange(0x0c..<0x17, with: Array("XDJ-700\0\0\0\0".utf8))
     var status = [UInt8](repeating: 0, count: 284)
     status.replaceSubrange(0..<11, with: Array("Qspt1WmJOL".utf8) + [0x0a])
-    status[0x21] = 1; status[0x28] = 1; status[0x29] = 3; status[0x2a] = 1; status[0x2f] = 10; status[0x7b] = 3
+    status[0x21] = 1; status[0x28] = 1; status[0x29] = 3; status[0x2a] = 1; status[0x2f] = 10; status[0x7b] = 3; status[0xa3] = 9
     func pump(_ seconds: Double, until done: () -> Bool = { false }) {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end && !done() { post(alive, ports.announce); post(status, ports.status); usleep(100_000) }
@@ -892,8 +930,9 @@ func djlink() throws {
     pump(8) { !monitor.snapshot().tracks.isEmpty }
     s = monitor.snapshot()
     let track = TrackID(sourcePlayer: 1, slot: 3, type: 1, id: 10)
-    check(s.joinedAs == 4 && s.playing == [1: track], "joins as player 4 and sees what's playing")
-    check(s.tracks[track] == TrackInfo(title: "TîtleTwo", artist: "Artist", key: "Am", bpm: 145.5), "fetches title, artist, key and tempo")
+    check(s.joinedAs == 4 && s.playing == [1: track] && s.beats == [1: 9], "joins as player 4 and sees what's playing, and the beat")
+    check(s.tracks[track] == TrackInfo(title: "TîtleTwo", artist: "Artist", key: "Am", bpm: 145.5, beats: (0..<1500).map { UInt32($0) * 400 }),
+          "fetches title, artist, key, tempo and the beat grid")
 
     // Junk on the network must be ignored, not crash anything.
     var random = SystemRandomNumberGenerator()
@@ -933,11 +972,13 @@ func link() throws {
     let s = monitor.snapshot()
     print("  players \(s.players), joined as \(s.joinedAs.map(String.init) ?? "-"), problem \(String(describing: s.problem))")
     print("  playing \(s.playing.keys.sorted())")
-    for (id, t) in s.tracks { print("  loaded: \(t.artist) - \(t.title)  [\(t.bpm ?? 0) BPM, \(t.key)]  id \(id.id)") }
+    for (player, beat) in s.beats { if let id = s.playing[player], let b = s.tracks[id]?.beats, b.indices.contains(beat - 1) { print("  player \(player) is \(Tracklist.clock(Double(b[beat - 1]) / 1000)) into its track") } }
+    for (id, t) in s.tracks { print("  id \(id.id): \(t.beats.count) beats, last at \(Tracklist.clock(Double(t.beats.last ?? 0) / 1000))")
+        print("  loaded: \(t.artist) - \(t.title)  [\(t.bpm ?? 0) BPM, \(t.key)]  id \(id.id)") }
 }
 
 let groups: [String: () throws -> Void] = [
-    "tracklist": tracklist, "djlink": djlink, "link": link,
+    "tracklist": tracklist, "cliplog": cliplog, "djlink": djlink, "link": link,
     "profiles": profiles, "midi": midi, "devices": devices,
     "loudness": loudness, "compare": compare, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
     "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,

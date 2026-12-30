@@ -29,6 +29,7 @@ When trying it for the first time, run `swift build -c release --product coretes
 - Light and dark modes
 - Full screen mode for the booth (⌃⌘F, Esc to leave)
 - Loudest point of the whole mix (LUFS, when it happened, highest peak), also noted in the tracklist, and the loudest since the app opened
+- A log of every time the master clipped: when, how long, which band, what was playing and how far into each track
 - Automatic tracklist from CDJs/XDJs on the network, kept whenever the app is open
 - Level meters, with warnings for clipping, silence, lost audio and low disk space
 - If the mixer disconnects, recording resumes in a new file when it's back
