@@ -1,0 +1,73 @@
+# Set Recorder: notes for coding agents
+
+A macOS app (Swift Package, macOS 14+) that records DJ sets from a mixer over USB, meters the channels and reads track names from CDJs. `README.md` describes what it does for the user.
+
+The quality bar: clean and safe, no bugs, no memory leaks, no security holes. A recording is someone's live set and can't be redone, so nothing may put it at risk.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `./test.sh` | Builds and runs every test group. No sound is played. |
+| `swift build -c release --product coretests && .build/release/coretests <group>` | One group |
+| `./build.sh` | Builds and signs `build/Set Recorder.app` |
+| `./install.sh --no-restart` | Builds and replaces the app in `/Applications`, leaving a running one alone |
+| `./install.sh` | The same, and restarts the app unless it is recording |
+| `swift icon/make-icon.swift [preview.png]` | Redraws the app icon |
+
+There is no XCTest. Tests are functions in `Sources/coretests/main.swift`, registered in the `groups` dictionary. A new group also goes in the `groups` list in `test.sh`, or it never runs. A group is killed after 60 seconds.
+
+Two entries are diagnostics for real hardware, not tests: `coretests devices` (what macOS sees of the mixer) and `coretests link` (what the players report). `link` can't get the network ports while the app is open.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `Sources/CRealtime` | The audio callback and its lock-free buffer, in C |
+| `Sources/RecorderCore` | All logic, with no UI |
+| `Sources/SetRecorder` | SwiftUI app. `AppModel.swift` connects it to the logic. |
+| `Sources/coretests` | Tests, with a fake mixer |
+
+In `RecorderCore`:
+
+- Recording: `Recorder` (what the Record button does, reconnecting, disk space), `CaptureSession` (drains the buffer to disk), `WAVWriter` (24-bit WAV, RF64 when large), `AudioDevice` (Core Audio, `LiveInput`), `Library` (file names)
+- Metering: `MeterBank`, `Loudness` (BS.1770, frequency bands)
+- Mixers: `MixerProfile` (USB layout and capabilities), `MixerMIDI`
+- Tracks: `DJLink` (packet parsing), `DJLinkMonitor` (networking), `Tracklist`, `ClipLog`
+
+## Rules
+
+**Audio callback** (`rt_ioproc` in `CRealtime.c`): never lock, allocate, log or do I/O. One producer and one consumer per buffer.
+
+**Recording comes first.** Meters have their own buffers and callbacks so they can't affect it, and recording works if they fail to start. Keep any new feature just as separate.
+
+**Threads.** `AppModel` and `MeterModel` run on the main actor, and `Recorder` is used from one thread. Capture, metering and networking have their own threads and share state under an `NSLock`. A manual thread that creates Foundation objects needs an `autoreleasepool` in its loop (`DJLinkMonitor`'s has none, so keep autoreleased objects out of it or add one). `OBJC_DEBUG_MISSING_POOLS=YES` reports objects made without a pool. Stop the audio device before shutting down what it feeds.
+
+**Network input is untrusted.** Check every length and offset from a player, keep the size limits and timeouts, and ignore senders outside the local network. The app reads from players and never sends playback commands.
+
+**UI.** Full screen draws everything at its real size. Use `.type(_:)` for text, `.scaledButton()` for buttons and multiply sizes by `uiScale`. Never use `scaleEffect`: it makes text blurry. Values that change many times a second go in `MeterModel`, so the menu bar isn't redrawn with them.
+
+**Full screen window.** SwiftUI keeps turning full screen off on the window, so `MainView` turns it back on. Don't remove that.
+
+## Adding a mixer
+
+`MixerProfile` is written for two mixers. Several properties are `== .xone96 ? a : b` or `== .djm900nxs`, so a third would silently take another mixer's values. Turn those into `switch`es first.
+
+1. Add the case, its USB layout, `matches(deviceName:)`, and whether it is experimental.
+2. Add its silence hint in `AppModel.swift`, and check what the UI shows for its capabilities.
+3. If it reports controls over MIDI, extend `MixerMIDI`.
+4. Extend the `profiles` tests and the table in `README.md`.
+
+A mixer stays experimental until it has been tried on the real hardware.
+
+## What has not been verified on hardware
+
+- DJM-900 nexus: everything. It was built from the manual.
+- How far into a track a clip happened: tested only against a simulated player.
+- A full recorded set with its tracklist and clip files.
+
+Reading title, artist, BPM and key was tried with XDJ-700s, and recording is for the Xone:96. Say what you couldn't test instead of assuming it works.
+
+## Git
+
+The repository uses SHA-256 object names. One commit per feature: a short subject, then `-` bullets saying what changed and why. Commit and push only when asked.
