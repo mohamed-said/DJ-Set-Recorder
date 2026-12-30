@@ -209,6 +209,9 @@ struct TracklistPanel: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Tracklist").type(.headline)
                 Text(model.recording ? "this recording" : "since the app opened").type(.caption).foregroundStyle(.secondary)
+                if model.tracklistEnabled, model.tracklistLines.count > shown {
+                    Text("\(model.tracklistLines.count) tracks, scroll up for earlier ones").type(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 // A setting, not something to read from across the booth.
                 if scale == 1 {
@@ -218,15 +221,67 @@ struct TracklistPanel: View {
             }
             if model.tracklistEnabled {
                 Text(model.tracklistStatus).type(.callout).foregroundStyle(.secondary)
-                // The latest few; the file has them all.
-                ForEach(model.tracklistLines.suffix(shown), id: \.self) {
-                    Text($0).type(.callout).monospacedDigit().lineLimit(1).truncationMode(.tail)
-                }
+                TrackLines(lines: model.tracklistLines, shown: shown)
                 Text("A track is listed once it has played for \(Int(Tracklist.minimum)) seconds without stopping.")
                     .type(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Every track, with room for `shown` of them. Stays on the newest one unless you have
+/// scrolled back to look at earlier ones.
+struct TrackLines: View {
+    let lines: [String]
+    let shown: Int
+    @Environment(\.uiScale) private var scale
+    @State private var contentHeight: CGFloat = 0
+    @State private var following = true
+
+    private struct Place: Equatable { var height, bottom: CGFloat }
+
+    /// All lines are equally tall, so the room for `shown` of them follows from the total.
+    private var height: CGFloat {
+        let gap = 4 * scale
+        guard lines.count > shown else { return contentHeight }
+        return max(0, (contentHeight + gap) / CGFloat(lines.count) * CGFloat(shown) - gap)
+    }
+
+    var body: some View {
+        if !lines.isEmpty {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4 * scale) {
+                        // By position: the same track can be listed twice in one minute.
+                        ForEach(lines.indices, id: \.self) { i in
+                            Text(lines[i]).type(.callout).monospacedDigit().lineLimit(1).truncationMode(.tail)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: Place.self) {
+                        Place(height: $0.size.height, bottom: $0.frame(in: .named("tracks")).maxY)
+                    } action: { place in
+                        // Only scrolling changes whether to follow, not a new line.
+                        if place.height == contentHeight { following = place.bottom <= height + 4 * scale }
+                        contentHeight = place.height
+                    }
+                }
+                .coordinateSpace(.named("tracks"))
+                .frame(height: height)
+                .onChange(of: lines.count) { old, new in
+                    if new < old { following = true } // another list, such as a new recording's
+                    if following { toEnd(scroll) }
+                }
+                .onChange(of: height) { if following { toEnd(scroll) } }
+                .onAppear { toEnd(scroll) }
+            }
+        }
+    }
+
+    /// Once the new line has been laid out.
+    private func toEnd(_ scroll: ScrollViewProxy) {
+        DispatchQueue.main.async { scroll.scrollTo(lines.count - 1, anchor: .bottom) }
     }
 }
 
