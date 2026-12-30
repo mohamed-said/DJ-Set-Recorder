@@ -553,6 +553,142 @@ func compare() throws {
             == [.listening, .loudest, .noSignal, .noSignal], "a channel heard under 3 s isn't judged yet")
 }
 
+/// Repeatable audio with the character of a track: a beat, a bass line, hats, noise and a
+/// quiet passage, in proportions that differ with `seed`. Left and right differ too.
+func track(seed: Int, seconds: Double, rate: Double) -> [Float] {
+    var x = UInt64(seed + 1) &* 0x9E37_79B9_7F4A_7C15
+    func random() -> Double { // 0..<1
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17
+        return Double(x >> 11) / 9_007_199_254_740_992
+    }
+    let kick = 0.1 + 0.3 * random(), bass = 0.02 + 0.2 * random(), hat = 0.01 + 0.15 * random(), hiss = 0.1 * random()
+    let note = 40 + 80 * random(), tone = 300 + 9000 * random(), beat = 60 / (90 + 80 * random()), width = random()
+    let quietFrom = seconds * 0.5 * random(), quietTo = quietFrom + 2 + 3 * random(), quiet = 0.1 + 0.5 * random()
+    var out = [Float](repeating: 0, count: Int(seconds * rate) * 2)
+    for i in 0..<out.count / 2 {
+        let t = Double(i) / rate, p = t.truncatingRemainder(dividingBy: beat)
+        let common = kick * exp(-p * 12) * sin(2 * .pi * 55 * p) + bass * sin(2 * .pi * note * t)
+        let side = hat * exp(-p * 30) * sin(2 * .pi * tone * t)
+        let e = t >= quietFrom && t < quietTo ? quiet : 1
+        out[2 * i] = Float(e * (common + side + hiss * (random() - 0.5)))
+        out[2 * i + 1] = Float(e * (common + side * width + hiss * (random() - 0.5)))
+    }
+    return out
+}
+
+func loudest(_ s: [Float], rate: Double) -> Double? {
+    var m = ChannelMeter(sampleRate: rate)
+    measure(&m, s)
+    return m.reading.maxLoudness
+}
+
+/// ffmpeg's loudest 3 seconds, to three decimals. Nil if it isn't installed.
+func ffmpegLoudest(_ s: [Float], rate: Double) throws -> Double? {
+    let raw = tmp.appendingPathComponent("\(UUID().uuidString).f32")
+    defer { try? FileManager.default.removeItem(at: raw) }
+    try s.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: raw)
+    let (code, out) = shell(["ffmpeg", "-nostats", "-f", "f32le", "-ar", "\(Int(rate))", "-ac", "2", "-i", raw.path, "-af",
+                             "ebur128=metadata=1,ametadata=mode=print:key=lavfi.r128.S:file=-", "-f", "null", "-"])
+    if code == 127 { return nil }
+    let all = out.split(separator: "\n").compactMap { $0.hasPrefix("lavfi.r128.S=") ? Double($0.dropFirst(13)) : nil }
+    check(code == 0 && !all.isEmpty, "ffmpeg measured the audio")
+    return all.max()
+}
+
+/// The "x dB quieter than CH n" figures, from audio to answer.
+func difference() throws {
+    // The same track turned down by a known amount reads quieter by exactly that amount.
+    for rate in [44100.0, 48000, 96000] {
+        let full = track(seed: 1, seconds: 8, rate: rate), reference = loudest(full, rate: rate)
+        var worst = 0.0
+        for db in [0.5, 1, 2.5, 3, 6, 7.3, 12, 20, 30] {
+            let turned = full.map { $0 * Float(pow(10, -db / 20)) }
+            let c = Comparison.of([.init(maxPeak: 1, maxLoudness: loudest(turned, rate: rate)), .init(maxPeak: 1, maxLoudness: reference)])
+            guard case .quieter(1, let got) = c[0], c[1] == .loudest else {
+                if db == 0.5, c[0] == .matches(1) { continue } // right on the line
+                check(false, "\(db) dB down is quieter"); return
+            }
+            worst = max(worst, abs(got - db))
+        }
+        check(worst < 0.001, "known gain changes read back at \(rate / 1000) kHz, worst error \(String(format: "%.5f", worst)) dB")
+    }
+
+    // Different tracks: every pair against ffmpeg's meter.
+    for rate in [44100.0, 48000] {
+        let tracks = (0..<10).map { track(seed: $0, seconds: 14, rate: rate) }
+        let own = tracks.map { loudest($0, rate: rate)! }
+        let theirs = try tracks.compactMap { try ffmpegLoudest($0, rate: rate) }
+        if theirs.isEmpty { print("  skip  ffmpeg not installed"); break }
+        var worst = 0.0, widest = 0.0
+        for a in own.indices { for b in own.indices where a != b {
+            worst = max(worst, abs((own[a] - own[b]) - (theirs[a] - theirs[b])))
+            widest = max(widest, theirs[a] - theirs[b])
+        } }
+        check(worst < 0.05 && widest > 3, "45 pairs of tracks up to \(String(format: "%.1f", widest)) dB apart agree with ffmpeg at \(rate / 1000) kHz, worst error \(String(format: "%.3f", worst)) dB")
+    }
+
+    // Four different tracks at once through the real audio callback, starting at different times.
+    let rate = 44100.0
+    func play(_ four: [[Float]]) -> [ChannelMeter.Reading] {
+        let bank = MeterBank(sampleRate: rate, layout: .xone96)
+        defer { bank.shutdown() }
+        let block = 512, frames = four[0].count / 2
+        var samples = [Float](repeating: 0, count: block * 12)
+        for start in stride(from: 0, to: frames - block, by: block) {
+            for i in 0..<block {
+                for c in 0..<8 { samples[i * 12 + c] = four[c / 2][(start + i) * 2 + c % 2] }
+                for c in 8..<12 { samples[i * 12 + c] = 0.9 } // loud master, which must not count
+            }
+            samples.withUnsafeMutableBytes { b in
+                var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                    mNumberChannels: 12, mDataByteSize: UInt32(b.count), mData: b.baseAddress))
+                var t = AudioTimeStamp(), out = AudioBufferList()
+                t.mSampleTime = Double(start); t.mFlags = .sampleTimeValid
+                for capture in bank.captures { _ = rt_ioproc(0, &t, &list, &t, &out, &t, UnsafeMutableRawPointer(capture)) }
+            }
+            if start / block % 200 == 199 { settle(bank) }
+        }
+        settle(bank)
+        for capture in bank.captures { check(rt_stats(capture).framesDropped == 0, "no audio lost on the way to the meter") }
+        return bank.snapshot().channels
+    }
+    func gaps(_ c: [Comparison]) -> (top: Int, db: [Double])? {
+        guard let top = c.firstIndex(of: .loudest) else { return nil }
+        var db = [Double](repeating: 0, count: c.count)
+        for (i, v) in c.enumerated() where i != top {
+            switch v {
+            case .quieter(top, let d): db[i] = d
+            case .matches(top): db[i] = 0
+            default: return nil
+            }
+        }
+        return (top, db)
+    }
+    var four = (0..<4).map { track(seed: 20 + $0, seconds: 12, rate: rate) }
+    for (i, db) in [-9.0, -2, 0, -5].enumerated() {
+        let late = i * 7001 * 2 // starts later than the others, off the meter's 100 ms grid
+        four[i] = [Float](repeating: 0, count: late) + four[i].dropLast(late).map { $0 * Float(pow(10, db / 20)) }
+    }
+    let first = play(four)
+    guard let g = gaps(Comparison.of(first)) else { check(false, "all four channels are judged"); return }
+    let theirs = try four.compactMap { try ffmpegLoudest($0, rate: rate) }
+    if theirs.count == 4 {
+        let top = theirs.max()!
+        check(theirs[g.top] == top, "the channel called loudest is the loudest by ffmpeg's meter")
+        let errors = zip(g.db, theirs).map { $0 == 0 ? max(0, top - $1 - 0.5) : abs($0 - (top - $1)) }
+        check(errors.max()! < 0.05, "gaps \(g.db.map { String(format: "%.1f", $0) }) agree with ffmpeg end to end, worst error \(String(format: "%.3f", errors.max()!)) dB")
+    }
+    // Following the advice must work: add the gap as gain and the channels match.
+    for i in 0..<4 { four[i] = four[i].map { $0 * Float(pow(10, g.db[i] / 20)) } }
+    let after = play(four).compactMap(\.maxLoudness)
+    check(after.count == 4 && after.max()! - after.min()! < 0.5, "raising each channel by its gap makes all four match, within \(String(format: "%.3f", after.max()! - after.min()!)) dB")
+
+    // The edge of "matches", and which channel is named.
+    func r(_ l: Double) -> ChannelMeter.Reading { .init(maxPeak: 0.5, maxLoudness: l) }
+    check(Comparison.of([r(-10.49), r(-10.5), r(-14), r(-10)])
+            == [.matches(3), .quieter(than: 3, db: 0.5), .quieter(than: 3, db: 4), .loudest], "under 0.5 dB counts as a match, and the right channel is named")
+}
+
 func bands() throws {
     for (hz, name) in [(60.0, "low"), (900, "mid"), (9000, "high")] {
         var m = BandMeter(sampleRate: 44100)
@@ -1003,7 +1139,7 @@ func link() throws {
 let groups: [String: () throws -> Void] = [
     "tracklist": tracklist, "cliplog": cliplog, "djlink": djlink, "link": link,
     "profiles": profiles, "midi": midi, "devices": devices,
-    "loudness": loudness, "compare": compare, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
+    "loudness": loudness, "compare": compare, "difference": difference, "bands": bands, "meterbank": meterbank, "meterspeed": meterspeed,
     "health": health, "slowstop": slowstop, "failedstart": failedstart, "lifecycle": lifecycle,
     "exact": exact, "long": long, "large": large, "disk": disk, "gaps": gaps,
     "crash": crash, "unplug": unplug, "blackhole": blackhole, "xone": xone,
