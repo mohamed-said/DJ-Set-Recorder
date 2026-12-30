@@ -8,6 +8,8 @@ import RecorderCore
     @Published var available = false
     @Published var controls = [ChannelControls](repeating: .init(), count: 4)
     @Published var mixPeak = MixPeak()
+    /// Since the app opened. Nothing resets it; it only goes up.
+    @Published var everPeak = MixPeak()
 }
 
 @MainActor final class AppModel: ObservableObject {
@@ -176,15 +178,21 @@ import RecorderCore
     func resetMeters() { recorder.input?.meters?.resetAll(); refreshMeters() }
 
     func resetMixPeak() {
+        updateMixPeak() // the all-time figure takes what's there first
         recorder.input?.meters?.resetMix()
         meterModel.mixPeak = MixPeak()
         mixPeakHeld = false
     }
 
     private func updateMixPeak() {
-        guard !mixPeakHeld, let meters = recorder.input?.meters else { return }
+        guard let meters = recorder.input?.meters else { return }
+        let reading = meters.snapshot().mix
+        var ever = meterModel.everPeak
+        ever.take(reading, at: Date().timeIntervalSinceReferenceDate)
+        if ever != meterModel.everPeak { meterModel.everPeak = ever }
+        guard !mixPeakHeld else { return }
         var peak = meterModel.mixPeak
-        peak.take(meters.snapshot().mix, at: recorder.isWriting ? recorder.elapsedSeconds : nil)
+        peak.take(reading, at: recorder.isWriting ? recorder.elapsedSeconds : nil)
         if peak != meterModel.mixPeak { meterModel.mixPeak = peak }
     }
 

@@ -44,6 +44,7 @@ struct Panel<Content: View>: View {
 struct BandPanel: View {
     let snapshot: MeterBank.Snapshot
     let mixPeak: MixPeak
+    let everPeak: MixPeak
     let reset: () -> Void
 
     var body: some View {
@@ -55,6 +56,7 @@ struct BandPanel: View {
                 headroom
             }
             loudest
+            everLoudest
             lane("High", "above 2.5 kHz", Palette.high, \.high)
             lane("Mid", "250 Hz – 2.5 kHz", Palette.mid, \.mid)
             lane("Low", "below 250 Hz", Palette.low, \.low)
@@ -79,6 +81,24 @@ struct BandPanel: View {
             Button("Reset", action: reset).controlSize(.small)
         }
         .help("The loudest 3 seconds of the master over the whole recording. It resets when you start recording.")
+    }
+
+    private var everLoudest: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Loudest since the app opened").font(.callout).foregroundStyle(.secondary)
+            Text(everPeak.loudness.map { "\(signed($0)) LUFS" } ?? "—")
+                .font(.title3.weight(.semibold)).monospacedDigit()
+            if let at = everPeak.loudnessAt {
+                Text("at \(Date(timeIntervalSinceReferenceDate: at).formatted(date: .omitted, time: .shortened))")
+                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let p = everPeak.peak {
+                Text(p >= Level.clip ? "Highest peak: clipped" : "Highest peak \(signed(Double(Level.db(p)))) dB")
+                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .help("Only changes when it is beaten. Recording and Reset don't affect it.")
     }
 
     @ViewBuilder private var headroom: some View {

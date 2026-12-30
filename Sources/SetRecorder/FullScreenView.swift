@@ -47,7 +47,7 @@ struct FullScreenView: View {
             Notices(model: model)
             HStack(alignment: .top, spacing: 18) {
                 VStack(spacing: 18) {
-                    BandPanel(snapshot: meters.snapshot, mixPeak: meters.mixPeak, reset: model.resetMixPeak)
+                    BandPanel(snapshot: meters.snapshot, mixPeak: meters.mixPeak, everPeak: meters.everPeak, reset: model.resetMixPeak)
                     TracklistPanel(model: model, shown: 8)
                 }
                 ChannelPanel(profile: model.profile, snapshot: meters.snapshot, controls: meters.controls,
