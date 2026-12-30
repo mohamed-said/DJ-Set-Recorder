@@ -225,9 +225,17 @@ import RecorderCore
 
     func shutdown() {
         timer?.invalidate()
-        midi?.close()
         collectClips()
+        if recorder.wantsRecording {
+            updateMixPeak()
+            mixPeakHeld = true
+            recorder.stop()
+        }
         updateTracklist()
+        // Everything is saved. What's left is letting go of devices, and macOS can hold that
+        // up for minutes, leaving an app that looks closed but isn't.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { _exit(0) }
+        midi?.close()
         link?.shutdown()
         recorder.shutdown()
     }
